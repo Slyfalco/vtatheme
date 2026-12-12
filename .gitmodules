@@ -1,0 +1,3 @@
+[submodule "third_party/ScePaf-RE"]
+	path = third_party/ScePaf-RE
+	url = https://github.com/GrapheneCt/ScePaf-RE.git

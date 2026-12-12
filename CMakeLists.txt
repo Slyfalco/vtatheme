@@ -1,0 +1,49 @@
+cmake_minimum_required(VERSION 3.5)
+
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+  if(DEFINED ENV{VITASDK})
+    set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain file")
+  else()
+    message(FATAL_ERROR "Please define VITASDK to point to your SDK path!")
+  endif()
+endif()
+
+project(vtatheme C CXX ASM)
+include("${VITASDK}/share/vita.cmake" REQUIRED)
+
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O2 -fno-builtin -std=gnu17")
+
+add_executable(${PROJECT_NAME} src/main.c src/xml.c src/appdb.c src/paf_wave.c src/picker.c src/tileart.c src/fx.c src/music.c src/video.c src/iconload.c src/page.cpp src/anim.cpp src/settings.c src/vmath.c src/paf_stubs.S)
+
+# Paf's C++ headers (ScePaf-RE, a submodule; build input only, nothing of it is shipped).
+set(PAF_RE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ScePaf-RE/include" CACHE PATH "ScePaf-RE include folder")
+target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${PAF_RE_INCLUDE})
+target_compile_options(${PROJECT_NAME} PRIVATE
+  "$<$<COMPILE_LANGUAGE:CXX>:-O2;-Wall;-fno-rtti;-fno-exceptions;-fno-builtin;-fshort-wchar;-fno-threadsafe-statics;-fno-sized-deallocation;-fpermissive;-Wno-unused-function;-Wno-sign-compare;-Wno-template-body;-D__declspec(x)=>")
+
+target_link_libraries(${PROJECT_NAME}
+  taihen_stub
+  SceLibKernel_stub
+  SceIofilemgr_stub
+  SceKernelThreadMgr_stub
+  SceKernelModulemgr_stub
+  SceSysmem_stub
+  SceGxm_stub_weak
+  SceAudio_stub
+  SceMotion_stub_weak
+  SceCtrl_stub_weak
+  z
+  gcc
+)
+
+set_target_properties(${PROJECT_NAME}
+  PROPERTIES LINK_FLAGS "-Wl,-q -nostdlib -nostartfiles"
+  COMPILE_FLAGS "-D__PSP2_USER__"
+)
+
+vita_create_self(${PROJECT_NAME}.suprx ${PROJECT_NAME}
+  CONFIG exports.yml
+  UNSAFE
+  STRIPPED
+  REL_OPTIMIZE
+)

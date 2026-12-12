@@ -121,6 +121,7 @@ static int bar_lo[MUSIC_BARS], bar_hi[MUSIC_BARS], bar_freq_x[MUSIC_BARS];
 static int ready;
 static vta_music M, M_pub;  /* M: the music thread's; M_pub: what effects read */
 static volatile int wanted, quit;
+static volatile unsigned last_read; /* when SceShell's thread last used the music (process time) */
 static SceUID music_thread = -1;
 static float peak_db = -60.0f, bass_avg, bass_prev;
 static unsigned last_beat_us;
@@ -292,7 +293,9 @@ static int music_loop(SceSize args, void *argp) {
 	(void)argp;
 	unsigned last = sceKernelGetProcessTimeLow();
 	while (!quit) {
-		if (!wanted) {
+		/* nobody looked for a quarter second (home screen not drawn: screen off, an app in
+		 * front): nothing to work for */
+		if (!wanted || sceKernelGetProcessTimeLow() - last_read > 250 * 1000) {
 			sceKernelDelayThread(200 * 1000);
 			last = sceKernelGetProcessTimeLow();
 			continue;
@@ -309,6 +312,7 @@ static int music_loop(SceSize args, void *argp) {
 /* The music now (SceShell's thread): just the last pass's values. */
 const vta_music *music_frame(float dt) {
 	(void)dt;
+	last_read = sceKernelGetProcessTimeLow();
 	return &M_pub;
 }
 

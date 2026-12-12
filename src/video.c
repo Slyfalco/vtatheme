@@ -89,6 +89,8 @@ typedef struct vta_video {
 	volatile int stop;
 	volatile int ended;    /* the reader thread has finished */
 	SceUID thread;
+	SceUID wake;           /* signalled when a new frame is wanted: the worker sleeps until then
+	                        * (no polling while the home screen isn't drawn, e.g. screen off) */
 	/* pictures */
 	void *own;
 	void *pic[VID_PICS];
@@ -1174,7 +1176,13 @@ static int worker(SceSize args, void *argp) {
 		if (v->pic_frame[k] == desired) {
 			__sync_synchronize();
 			v->lock = 0;
-			sceKernelDelayThread(2000);
+			/* nothing to do until SceShell's thread wants another frame (at most 100 ms, so a
+			 * missed signal never stalls it) */
+			SceUInt timeout = 100 * 1000;
+			if (v->wake > 0)
+				sceKernelWaitSema(v->wake, 1, &timeout);
+			else
+				sceKernelDelayThread(2000);
 			continue;
 		}
 		v->pic_frame[k] = -2;
@@ -1200,6 +1208,8 @@ int vta_video_stopping(vta_video *v) {
 	if (!v || v->thread <= 0)
 		return 1;
 	v->stop = 1;
+	if (v->wake > 0)
+		sceKernelSignalSema(v->wake, 1);
 	return v->ended;
 }
 
@@ -1213,9 +1223,13 @@ void vta_video_close(vta_video *v) {
 		return;
 	if (v->thread > 0) {
 		v->stop = 1;
+		if (v->wake > 0)
+			sceKernelSignalSema(v->wake, 1);
 		SceUInt timeout = 500000;
 		sceKernelWaitThreadEnd(v->thread, NULL, &timeout);
 	}
+	if (v->wake > 0)
+		sceKernelDeleteSema(v->wake);
 	if (v->fd >= 0)
 		sceIoClose(v->fd);
 	if (v->buf_blk > 0) {
@@ -1286,6 +1300,7 @@ static int video_start(vta_video *v, const char *path, void **texs, void **own, 
 	v->want = 0;
 	static vta_video *arg;
 	arg = v;
+	v->wake = sceKernelCreateSema("vtatheme_video_wake", 0, 0, 1, NULL);
 	/* below normal priority (0.17t): on a boot SceShell's own threads on these cores (icons,
 	 * app.db, the LiveArea) start up while the first wave plays; it lagged when we competed. A
 	 * frame we're late with is just skipped. On the cores SceShell's UI thread doesn't use. */
@@ -1427,7 +1442,11 @@ int vta_video_frame(vta_video *v, float t) {
 	if (v->stop && !v->ended)
 		v->stop = 0; /* asked to stop, then shown again before it did */
 	int f = frame_for(v, t);
-	v->want = f;
+	if (v->want != f) {
+		v->want = f;
+		if (v->wake > 0)
+			sceKernelSignalSema(v->wake, 1);
+	}
 	if (v->pic_frame[v->shown] == f)
 		return v->shown;
 	/* the worker's picture, if it's done (never wait: the worker may be mid-frame) */

@@ -125,10 +125,11 @@ After reading, the plugin only treats a theme as a plugin theme if at least one 
 - `MotionDepth` is on, or `IconLayout` uses a layout other than `grid` (for the home screen or
   folders),
 - `AppPageAnimation` does something,
-- a system icon is set.
+- a system icon is set,
+- `MusicUI` follows the music with at least one of its settings.
 
-So a theme whose plugin block only has `MusicUI`, or only custom waves that no background uses, is
-treated as having no plugin data.
+So a theme whose plugin block only has custom waves that no background uses is treated as having
+no plugin data.
 
 ## Per background: BackgroundParam
 
@@ -571,8 +572,6 @@ black. It takes one more of the 32 effect places; if there's no room left, there
 | `iconPulse` | `"band amount"` | off | The home icons pulse in size. `amount` is clamped to -0.3..0.3. |
 | `iconTint` | `"band amount r g b"` | off | The home icons are tinted towards the colour. `amount` and each colour number are clamped to 0..1; the colour defaults to white. |
 | `statusTint` | `"band amount r g b"` | off | The same for the status bar. |
-
-`MusicUI` on its own doesn't make the plugin active for a theme (see When the plugin is active).
 
 ## System icons: m_systemIcons
 

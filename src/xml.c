@@ -1440,7 +1440,8 @@ int theme_load(const char *dir, vta_theme *t, int (*get_base)(int, void *)) {
 		}
 	}
 	ret = used || fx_used || t->anim_count || t->depth_style || t->layout || t->folder_layout || t->app_on || t->app_custom ||
-	      t->sysicon[0][0] || t->sysicon[1][0] || t->sysicon[2][0] || t->sysicon[3][0] ? 1 : 0;
+	      t->sysicon[0][0] || t->sysicon[1][0] || t->sysicon[2][0] || t->sysicon[3][0] ||
+	      t->ui_pulse_band || t->ui_tint_band || t->ui_status_band ? 1 : 0; /* MusicUI on its own counts too */
 out:
 	sceKernelFreeMemBlock(blk);
 	return ret;

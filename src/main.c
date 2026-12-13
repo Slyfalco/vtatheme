@@ -170,6 +170,10 @@ static unsigned rows_hash(void) {
 	return h;
 }
 static int rows_known;
+static int rows_gen; /* counts page row changes: fx.c shows the pages' effects again */
+int vta_rows_gen(void) {
+	return rows_gen;
+}
 
 static int read_rows(int retries) {
 	/* A write in progress usually takes a few ms: retry briefly so the switch gets current
@@ -469,6 +473,8 @@ static int refresh(int from_watch) {
 	 * custom wave (picker.c compares with the image saved with the choice). */
 	if (n > 0 && is_custom_theme_dir(theme_dir))
 		picker_rows_seen(rows, theme_dir);
+	if (rows_hash() != before)
+		rows_gen++; /* e.g. a page set to a stock wave in edit mode: its effects go */
 	if (!first && rows_hash() == before) {
 		/* Same rows. Re-applying the same theme after editing its theme.xml also writes
 		 * identical rows, so check that file's date too (one stat). */

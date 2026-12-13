@@ -348,6 +348,7 @@ void choices_load(const char *dir, int keep_saved);
 void picker_choices_check(const vta_theme *t);
 int picker_choice(int page); /* custom wave id picked for the page (PICK_EFFECT + id: an effect), 0 = none */
 int picker_gen(void);         /* changes whenever a choice does */
+int vta_rows_gen(void);       /* changes whenever the home page rows (app.db) do */
 
 void picker_rows_seen(const page_row *rows, const char *theme_dir);
 const char *vta_page_file(int page); /* main.c: the page's image from app.db, NULL if unknown */

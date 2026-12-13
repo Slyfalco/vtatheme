@@ -1370,11 +1370,13 @@ static void fx_cb(void *arg) {
 	for (int j = 0; j < FX_SLOTS; j++)
 		S[j].seen = 0;
 	int budget = FX_MAKE_PER_FRAME;
-	/* a wave-picker choice changed a page's effects: every page and the wave layer start over
-	 * (the wave layer's old effects fade out as on a page change) */
-	static int seen_gen;
-	if (picker_gen() != seen_gen) {
+	/* a wave-picker choice or a page edit (another background, a stock wave) changed a page's
+	 * effects: every page and the wave layer start over (the wave layer's old effects fade out as
+	 * on a page change) */
+	static int seen_gen, seen_rows;
+	if (picker_gen() != seen_gen || vta_rows_gen() != seen_rows) {
 		seen_gen = picker_gen();
+		seen_rows = vta_rows_gen();
 		for (int j = 0; j < FX_SLOTS; j++)
 			S[j].page = 0;
 		for (int kind = 0; kind < 2; kind++)

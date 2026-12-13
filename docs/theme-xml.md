@@ -208,6 +208,10 @@ Up to 16 `CustomWave` elements are read.
 Other attributes (such as `name`) are ignored by the plugin. If the stock wave can't be read on
 the Vita, the custom wave is skipped.
 
+A custom wave that writes every field doesn't depend on its stock wave at all; `basedOn` then only
+matters for fields left out. VitaTheme Architect writes custom waves this way, starting from a
+preset.
+
 Custom waves that no background uses are still loaded and offered in the home screen's
 background picker.
 

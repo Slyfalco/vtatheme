@@ -30,6 +30,7 @@ int paf_wave_enabled(void);                       /* 1 drawn, 0 off, -1 unknown 
 int paf_wave_set_enabled(int on);                 /* off = its draw swapped for just the screen clear */
 int paf_wave_read(unsigned int slot, void *out);  /* the slot's current values, 0 on success */
 int paf_wave_write(unsigned int slot, void *param);/* sets the header, then the slot */
+int paf_wave_set_speed(float time_step);           /* the wave's motion; < 0 = built-in. 0 when set */
 
 /* xml.c: theme.xml (read-only). */
 #define MAX_EFFECTS   32 /* Effect definitions in a theme (fx.c keeps a 32-bit mask of them) */
@@ -250,6 +251,7 @@ typedef struct {
 	int id;
 	int base;        /* basedOn stock wave */
 	unsigned char param[WAVE_SIZE] __attribute__((aligned(16)));
+	float speed;     /* its own FFTWave time_step for the motion; < 0 = the Vita's built-in speed */
 	int music_count;
 	vta_wave_bind music[WAVE_MUSIC];
 } vta_wave;

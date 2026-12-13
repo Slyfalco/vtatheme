@@ -386,6 +386,8 @@ static int parse_wave(element *cw, vta_wave *w, int (*get_base)(int, void *)) {
 	}
 	w->id = id;
 	w->base = base;
+	float base_ts;
+	sceClibMemcpy(&base_ts, w->param + 0x1D8, 4);
 	int set = 0;
 	element sec;
 	const char *p = cw->body.p;
@@ -407,6 +409,12 @@ static int parse_wave(element *cw, vta_wave *w, int (*get_base)(int, void *)) {
 			}
 		p = sec.after;
 	}
+	/* Its own speed only when time_step differs from its stock wave's: a wave that keeps the
+	 * stock value moves as the stock one does (the Vita never uses that value, see
+	 * paf_wave_set_speed). */
+	float ts;
+	sceClibMemcpy(&ts, w->param + 0x1D8, 4);
+	w->speed = ts != base_ts && ts >= 0.0f && ts <= 1.0f ? ts : -1.0f;
 	return 1;
 }
 

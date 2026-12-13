@@ -16,6 +16,7 @@
 
 #include "vta.h"
 #include "vta_mod.h"
+#include "vmath.h"
 
 static void *(*get_graphics)(void);
 static void **(*get_wave_info)(void *graphics, int init);
@@ -152,6 +153,58 @@ int paf_wave_set_enabled(int on) {
 	*(void **)(cmd + 8) = on ? (void *)(paf_text + WAVE_DRAW_OFS) : (void *)wave_clear_only;
 	return 0;
 }
+/* ----------------------------------------------------------- wave speed */
+/* How fast the wave moves (3.60 analysis, local only): each ocean (the renderer's instance list,
+ * head +0x920, first +0x924; the ocean at instance +0x48) keeps a grid of 16-byte entries at
+ * ocean +0xB8: the frequency's phase (re, im), then its turn per frame (cos w, sin w), with
+ * w = sqrt(g * |k|) * time_step * 0.15 and k = (pi / patch * row, 2 pi / patch * column);
+ * columns at ocean +0x18, rows at +0x1C. Paf fills the turns once, when the renderer is made,
+ * from its built-in values (g 9.81, patch 100, time_step 0.025); a wave's own values reach the
+ * ocean later and only rebuild its shape. So every wave moves at that speed, whatever its
+ * time_step says. Here the turns are filled again for another time_step (with the same built-in
+ * g and patch, so 0.025 is exactly the stock motion); the phases carry on, so nothing jumps. */
+#define BUILTIN_TIME_STEP 0.025f
+static float speed_now = BUILTIN_TIME_STEP; /* what the turns were last filled for */
+
+int paf_wave_set_speed(float time_step) {
+	float ts = time_step < 0.0f ? BUILTIN_TIME_STEP : time_step;
+	if (ts == speed_now)
+		return 0;
+	char *ctx = paf_text ? wave_ctx() : NULL;
+	if (!ctx)
+		return -1;
+	char *head = ctx + 0x920;
+	char *inst = *(char **)(ctx + 0x924);
+	int done = 0;
+	for (int guard = 0; inst != head && guard < 8; guard++) {
+		if (!ptr_ok(inst))
+			return -1;
+		char *ocean = inst + 0x48;
+		int cols = *(int *)(ocean + 0x18), rows = *(int *)(ocean + 0x1C);
+		float *e = *(float **)(ocean + 0xB8);
+		/* frequency (0,0) never turns: its turn must read (1, 0) if this is the grid */
+		if (cols < 1 || cols > 256 || rows < 1 || rows > 256 || !ptr_ok(e) || e[2] != 1.0f || e[3] != 0.0f)
+			return -1;
+		const float pi = 3.14159265f, g = 9.81f, patch = 100.0f;
+		for (int r = 0; r < rows; r++)
+			for (int c = 0; c < cols; c++) {
+				float kx = pi / patch * (float)r, ky = 2.0f * pi / patch * (float)c;
+				float kk = kx * kx + ky * ky;
+				float len = kk > 1.17549435e-38f ? vsqrtf(kk) : 0.0f;
+				float w = vsqrtf(g * len) * ts * 0.15f;
+				float *t = e + 4 * (r * cols + c) + 2;
+				t[0] = w == 0.0f ? 1.0f : vta_cosf(w);
+				t[1] = w == 0.0f ? 0.0f : vta_sinf(w);
+			}
+		done++;
+		inst = *(char **)(inst + 4);
+	}
+	if (!done)
+		return -1;
+	speed_now = ts;
+	return 0;
+}
+
 int paf_wave_can_read(void) {
 	return st_material != NULL;
 }

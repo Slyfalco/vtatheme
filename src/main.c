@@ -907,7 +907,19 @@ static SceUInt32 decide(SceUInt32 index, int *page_out, int *guessed_out, int *c
 static SceUInt64 wave_off_due; /* process time to switch off at, 0 = nothing pending */
 static int wave_is_off;
 
+/* The speed of the wave switched to: a custom wave's own (when it has one), else built-in. */
+static void wave_speed_for(SceUInt32 out) {
+	float speed = -1.0f;
+	for (int k = 0; k < 2 && S; k++)
+		if (pool[k] >= 0 && pool[k] == (int)out && pool_wave[k] > 0)
+			for (int i = 0; i < S->theme.wave_count; i++)
+				if (S->theme.waves[i].id == pool_wave[k])
+					speed = S->theme.waves[i].speed;
+	paf_wave_set_speed(speed);
+}
+
 static void wave_after_switch(int page, SceUInt32 out, float interval) {
+	wave_speed_for(out);
 	if ((int)out == BLACK_WAVE && page_hides_wave(page)) {
 		if (!wave_is_off && !wave_off_due) {
 			float f = interval > 0.0f ? interval : 0.0f;
@@ -932,6 +944,7 @@ void vta_wave_tick(void) {
 
 /* Theme gone / plugin off: the wave always comes back. */
 static void wave_restore(void) {
+	paf_wave_set_speed(-1.0f);
 	wave_off_due = 0;
 	if (wave_is_off) {
 		paf_wave_set_enabled(1);

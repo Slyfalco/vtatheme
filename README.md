@@ -2,7 +2,7 @@
 
 A taiHEN plugin for the PS Vita that lets custom themes do more on the home screen. It's the
 Vita side of [VitaTheme Architect](https://github.com/Slyfalco/Vita-Theme-Architect), which
-makes the themes and installs this plugin for you when a theme needs it.
+makes the themes and installs this plugin for you when a theme uses it (optional).
 
 A theme that uses it still works without it: the Vita just shows the theme the stock way.
 

@@ -237,6 +237,11 @@ Fields marked **4** hold four numbers. Write one number for every other field.
 
 Field names that don't belong to the section are ignored.
 
+`FFTWave` `time_step` is the wave's speed. 0.025 is the speed every stock wave moves at, whatever
+time_step its stock values hold: the Vita itself never moves a wave by that value. The plugin moves
+a custom wave by its own `time_step` when it differs from its stock wave's, and at the stock speed
+when it is the same. `gravity` and `patch_size` change the wave's shape, not its speed.
+
 ### Writing a field
 
 A field can be written in three ways. The plugin uses the first that applies:

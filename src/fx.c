@@ -1516,8 +1516,63 @@ static void status_follow_music(int reset) {
 		last[c] = reset ? -1.0f : rgb[c];
 }
 
+/* MusicUI screenShake: the pages (picture, effects on them, icons) shake with the music; the wave
+ * behind, the status bar and the page dots stay. A rumble of four sines (the same in the app's
+ * simulator), SHAKE_PX at full music and sensitivity 1. Each page's own position is kept and
+ * put back when the shake stops or the widget shows another page. */
+#define SHAKE_PX 24.0f
+static void *shake_inner[FX_SLOTS];
+static float shake_base[FX_SLOTS][2];
+static void shake_follow_music(const fx_slot *sl, int n, int reset) {
+	static int driven;
+	int on = T && T->ui_shake_band && !reset && vta_music_on(VTA_MUSIC_EFFECTS);
+	if (!on && !driven)
+		return;
+	float dx = 0.0f, dy = 0.0f;
+	if (on) {
+		const float tau = 6.2831853f;
+		float a = SHAKE_PX * T->ui_shake * mval_for(VTA_MUSIC_EFFECTS, T->ui_shake_band);
+		float t = clock_s - 60.0f * (float)(int)(clock_s / 60.0f); /* small, for float precision */
+		dx = a * (0.6f * vta_sinf(tau * 13.1f * t) + 0.4f * vta_sinf(tau * 21.7f * t + 1.3f));
+		dy = a * (0.6f * vta_sinf(tau * 15.3f * t + 0.7f) + 0.4f * vta_sinf(tau * 19.9f * t + 2.1f));
+	}
+	/* widgets no longer listed (or showing another page): their own position back */
+	for (int j = 0; j < FX_SLOTS; j++) {
+		if (!shake_inner[j])
+			continue;
+		int still = 0;
+		for (int i = 0; i < n && i < FX_SLOTS; i++)
+			if (sl[i].inner == shake_inner[j])
+				still = 1;
+		if (!still || !on) {
+			vta_page_shake(shake_inner[j], shake_base[j], 0.0f, 0.0f);
+			shake_inner[j] = NULL;
+		}
+	}
+	driven = on;
+	if (!on)
+		return;
+	for (int i = 0; i < n && i < FX_SLOTS; i++) {
+		int j = -1, free_j = -1;
+		for (int k = 0; k < FX_SLOTS; k++) {
+			if (shake_inner[k] == sl[i].inner)
+				j = k;
+			else if (!shake_inner[k] && free_j < 0)
+				free_j = k;
+		}
+		if (j < 0) {
+			if (free_j < 0 || vta_page_pos(sl[i].inner, shake_base[free_j]) != 0)
+				continue;
+			j = free_j;
+			shake_inner[j] = sl[i].inner;
+		}
+		vta_page_shake(shake_inner[j], shake_base[j], dx, dy);
+	}
+}
+
 static void icons_follow_music(const fx_slot *sl, int n, int reset) {
 	status_follow_music(reset);
+	shake_follow_music(sl, n, reset);
 	static int driven; /* icons were being moved: switched off, they go back to normal once */
 	int on = T && (T->ui_pulse_band || T->ui_tint_band) && !reset && vta_music_on(VTA_MUSIC_ICONS);
 	if (!on && !reset && !driven)
@@ -1574,9 +1629,9 @@ void fx_theme_changed(const vta_theme *t) {
 	if (T)
 		np_free(); /* the next-page picture (its loader job and memory) */
 	if (T) {
-		if (T->ui_pulse_band || T->ui_tint_band || T->ui_status_band) {
+		if (T->ui_pulse_band || T->ui_tint_band || T->ui_status_band || T->ui_shake_band) {
 			fx_slot sl[FX_SLOTS];
-			icons_follow_music(sl, vta_fx_slots(sl), 1); /* icons and status bar back to normal */
+			icons_follow_music(sl, vta_fx_slots(sl), 1); /* icons, status bar and pages back to normal */
 		}
 		release_sprites();
 		for (int i = 0; i < MAX_EFFECTS; i++) {

@@ -123,8 +123,8 @@ static vta_music M, M_pub;  /* M: the music thread's; M_pub: what effects read *
 static volatile int wanted, quit;
 static volatile unsigned last_read; /* when SceShell's thread last used the music (process time) */
 static SceUID music_thread = -1;
-static float peak_db = -60.0f, bass_avg, bass_prev;
-static unsigned last_beat_us;
+static float peak_db = -60.0f, bass_avg, bass_prev, all_avg, all_prev;
+static unsigned last_beat_us, last_peak_us;
 
 static float log2_(float x) {
 	union {
@@ -238,13 +238,14 @@ static void analyse(float dt) {
 			im[n] = 0.0f;
 		}
 		fft();
-		float db[MUSIC_BARS], top = -120.0f, bass_p = 0.0f;
+		float db[MUSIC_BARS], top = -120.0f, bass_p = 0.0f, all_p = 0.0f;
 		for (int k = 0; k < MUSIC_BARS; k++) {
 			float p = 0.0f;
 			for (int b = bar_lo[k]; b < bar_hi[k]; b++)
 				p += re[b] * re[b] + im[b] * im[b];
 			if (bar_freq_x[k] < 160)
 				bass_p += p;
+			all_p += p;
 			db[k] = 3.0103f * log2_(p * (16.0f / (FFT_N * FFT_N)) + 1e-12f); /* full-scale sine ~0 dB */
 			top = db[k] > top ? db[k] : top;
 		}
@@ -265,6 +266,13 @@ static void analyse(float dt) {
 			last_beat_us = t0;
 		}
 		bass_prev = bass_p;
+		/* peak: the whole music's power jumping well over its recent average (any loud hit) */
+		all_avg += (all_p - all_avg) * clamp01(dt * 2.0f);
+		if (all_p > all_avg * 1.5f && all_p > all_prev && t0 - last_peak_us > 150000 && all_p > 1e-3f) {
+			M.peak = 1.0f;
+			last_peak_us = t0;
+		}
+		all_prev = all_p;
 		int played = (int)(total - (unsigned)behind - open_total);
 		M.song_s = played > 0 ? (float)played / (float)freq : 0.0f;
 	} else {
@@ -273,6 +281,8 @@ static void analyse(float dt) {
 	}
 	if (!playing || t0 != last_beat_us)
 		M.beat -= M.beat * clamp01(dt * 8.0f);
+	if (!playing || t0 != last_peak_us)
+		M.peak -= M.peak * clamp01(dt * 10.0f);
 	float sum[3] = {0, 0, 0};
 	int cnt[3] = {0, 0, 0};
 	for (int k = 0; k < MUSIC_BARS; k++) {
@@ -328,6 +338,7 @@ float music_band(const vta_music *m, int band) {
 	case MB_MID: return m->mid;
 	case MB_TREBLE: return m->treble;
 	case MB_BEAT: return m->beat;
+	case MB_PEAK: return m->peak;
 	default:
 		return band >= MB_BAR0 && band < MB_BAR0 + MUSIC_BARS ? m->bars[band - MB_BAR0] : 0.0f;
 	}

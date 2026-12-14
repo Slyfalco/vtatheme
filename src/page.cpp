@@ -418,6 +418,25 @@ extern "C" void vta_icons_music(void *inner_p, float scale, const float rgb[3]) 
 	icons->SetColor(math::v4(rgb[0], rgb[1], rgb[2], 1.0f));
 }
 
+// MusicUI screenShake: the page's inner widget (its picture, effect layers and icons) moved off
+// its own position by (dx, dy) screen pixels (y down; Paf's y is up).
+extern "C" int vta_page_pos(void *inner_p, float out[2]) {
+	ui::Widget *inner = (ui::Widget *)inner_p;
+	if (!widget(inner))
+		return -1;
+	out[0] = ((const float *)&inner->m_pos)[0];
+	out[1] = ((const float *)&inner->m_pos)[1];
+	return 0;
+}
+
+extern "C" void vta_page_shake(void *inner_p, const float base[2], float dx, float dy) {
+	ui::Widget *inner = (ui::Widget *)inner_p;
+	if (!widget(inner))
+		return;
+	float z = ((const float *)&inner->m_pos)[2];
+	inner->SetPos(math::v4(base[0] + dx, base[1] - dy, z, 0.0f));
+}
+
 // ---- more of the UI following the music (0.12e) ----
 // The status bar is indicator_plugin's (SceShell's plugin list). statusTint colours every one of
 // its scenes (SetColor on the scene), white puts it back.

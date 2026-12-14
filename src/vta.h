@@ -258,11 +258,12 @@ typedef struct {
 
 /* music.c: the theme music as it plays (SceShell's BGM port), analysed once a frame. */
 #define MUSIC_BARS 16
-enum { MB_LEVEL, MB_BASS, MB_MID, MB_TREBLE, MB_BEAT, MB_BAR0 };
+enum { MB_LEVEL, MB_BASS, MB_MID, MB_TREBLE, MB_BEAT, MB_PEAK, MB_BAR0 };
 typedef struct {
 	int playing;
 	float level, bass, mid, treble; /* 0..1 */
 	float beat;                     /* 1 on a beat, then falls away */
+	float peak;                     /* 1 on a loud hit anywhere in the music, then falls away */
 	float bars[MUSIC_BARS];         /* 40 Hz .. 16 kHz */
 	float song_s;                   /* seconds since the music port opened */
 } vta_music;
@@ -289,6 +290,8 @@ typedef struct {
 	float ui_pulse, ui_tint, ui_tint_rgb[3];
 	int ui_status_band;              /* statusTint="band amount r g b": the status bar */
 	float ui_status, ui_status_rgb[3];
+	int ui_shake_band;               /* screenShake="band sensitivity": the pages shake */
+	float ui_shake;                  /* 0..1 */
 	int anim_count;
 	vta_anim anims[MAX_ANIMS];
 	int anim_default; /* m_customAnimations scroll="id": every page's, unless it sets its own; 0 = stock */
@@ -391,6 +394,8 @@ typedef struct {
 	int page;     /* home page number (1-based) it shows now */
 } fx_slot;
 int vta_fx_slots(fx_slot out[FX_SLOTS]);                /* page widgets with content */
+void vta_page_shake(void *inner, const float base[2], float dx, float dy); /* page at base + (dx, dy) screen px */
+int vta_page_pos(void *inner, float out[2]);             /* the page's inner widget position, 0 when read */
 void *vta_fx_layer(void *inner, int make);               /* our layer on that page */
 void *vta_fx_sprite(void *layer, int k, void *tex);      /* k-th sprite; made (with tex) if missing and tex given */
 void vta_fx_sprite_set(void *sprite, float x, float y, float size, float rot, const float rgb[3], float a);

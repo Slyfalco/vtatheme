@@ -725,7 +725,7 @@ static int parse_track(element *tr, vta_track *k) {
 }
 
 /* "band n1 n2 ..." (music): the band (MB_* + 1, 0 if unknown) and up to n numbers after it.
- * Bands: level bass mid treble beat bar0..bar15. */
+ * Bands: level bass mid treble beat peak bar0..bar15. */
 static int band_attr(span a, const char *name, float *nums, int n) {
 	span s;
 	if (!attr(a, name, &s))
@@ -735,8 +735,8 @@ static int band_attr(span a, const char *name, float *nums, int n) {
 	while (s.p < s.end && !is_space(*s.p))
 		s.p++;
 	int len = (int)(s.p - w), band = -1;
-	static const char *names[] = {"level", "bass", "mid", "treble", "beat"};
-	for (int i = 0; i < 5; i++)
+	static const char *names[] = {"level", "bass", "mid", "treble", "beat", "peak"};
+	for (int i = 0; i < 6; i++)
 		if (len == (int)sceClibStrnlen(names[i], 8) && sceClibMemcmp(w, names[i], len) == 0)
 			band = i;
 	if (band < 0 && len >= 4 && len <= 5 && sceClibMemcmp(w, "bar", 3) == 0) {
@@ -1314,6 +1314,9 @@ int theme_load(const char *dir, vta_theme *t, int (*get_base)(int, void *)) {
 		t->ui_status = clamp01(st[0]);
 		for (int i = 0; i < 3; i++)
 			t->ui_status_rgb[i] = st[i + 1] < 0 ? 0 : st[i + 1] > 1 ? 1 : st[i + 1];
+		float sh[1] = {0.5f};
+		t->ui_shake_band = band_attr(mui.attrs, "screenShake", sh, 1);
+		t->ui_shake = clamp01(sh[0]);
 	}
 	element fxs;
 	if (find_child(ext.body, "m_effects", &fxs)) {
@@ -1449,7 +1452,7 @@ int theme_load(const char *dir, vta_theme *t, int (*get_base)(int, void *)) {
 	}
 	ret = used || fx_used || t->anim_count || t->depth_style || t->layout || t->folder_layout || t->app_on || t->app_custom ||
 	      t->sysicon[0][0] || t->sysicon[1][0] || t->sysicon[2][0] || t->sysicon[3][0] ||
-	      t->ui_pulse_band || t->ui_tint_band || t->ui_status_band ? 1 : 0; /* MusicUI on its own counts too */
+	      t->ui_pulse_band || t->ui_tint_band || t->ui_status_band || t->ui_shake_band ? 1 : 0; /* MusicUI on its own counts too */
 out:
 	sceKernelFreeMemBlock(blk);
 	return ret;

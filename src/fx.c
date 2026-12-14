@@ -1520,7 +1520,7 @@ static void status_follow_music(int reset) {
  * behind, the status bar and the page dots stay. A rumble of four sines (the same in the app's
  * simulator), SHAKE_PX at full music and sensitivity 1. Each page's own position is kept and
  * put back when the shake stops or the widget shows another page. */
-#define SHAKE_PX 24.0f
+#define SHAKE_PX 16.0f
 static void *shake_inner[FX_SLOTS];
 static float shake_base[FX_SLOTS][2];
 static void shake_follow_music(const fx_slot *sl, int n, int reset) {

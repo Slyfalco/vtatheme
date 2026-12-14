@@ -262,8 +262,8 @@ enum { MB_LEVEL, MB_BASS, MB_MID, MB_TREBLE, MB_BEAT, MB_PEAK, MB_BAR0 };
 typedef struct {
 	int playing;
 	float level, bass, mid, treble; /* 0..1 */
-	float beat;                     /* 1 on a beat, then falls away */
-	float peak;                     /* 1 on a loud hit anywhere in the music, then falls away */
+	float beat;                     /* on a beat: as loud as the bass is then, then falls away */
+	float peak;                     /* on a loud hit anywhere in the music: as loud as it is, then falls away */
 	float bars[MUSIC_BARS];         /* 40 Hz .. 16 kHz */
 	float song_s;                   /* seconds since the music port opened */
 } vta_music;

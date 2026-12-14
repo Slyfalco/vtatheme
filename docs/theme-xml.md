@@ -105,10 +105,10 @@ numbers: `"band amount"`. The bands are:
 
 | Band | Meaning |
 |---|---|
-| `level` | Overall loudness, 0..1 |
+| `level` | Overall loudness, 0..1, measured against the song's loudest part, so light parts stay lower than heavy ones |
 | `bass`, `mid`, `treble` | Loudness in that range, 0..1 |
-| `beat` | 1 on a beat, then falls away |
-| `peak` | 1 on any loud hit in the music (a drum, a drop), then falls away quickly |
+| `beat` | On a beat, as strong as the bass is loud then (up to 1), then falls away |
+| `peak` | On any loud hit in the music (a drum, a drop), as strong as the music is loud then (up to 1), then falls away quickly |
 | `bar0` to `bar15` | 16 frequency bars from low to high (`bar05` also works) |
 
 An unknown band name means the setting is off. The numbers after the band are clamped to -1..10
@@ -582,7 +582,7 @@ black. It takes one more of the 32 effect places; if there's no room left, there
 | `iconPulse` | `"band amount"` | off | The home icons pulse in size. `amount` is clamped to -0.3..0.3. |
 | `iconTint` | `"band amount r g b"` | off | The home icons are tinted towards the colour. `amount` and each colour number are clamped to 0..1; the colour defaults to white. |
 | `statusTint` | `"band amount r g b"` | off | The same for the status bar. |
-| `screenShake` | `"band sensitivity"` | off | The home pages (picture, effects on them and icons) shake. `sensitivity` is clamped to 0..1 (default 0.5); 1 shakes up to 24 pixels. The wave, status bar and page dots stay still. |
+| `screenShake` | `"band sensitivity"` | off | The home pages (picture, effects on them and icons) shake. `sensitivity` is clamped to 0..1 (default 0.5); 1 shakes up to 16 pixels. The wave, status bar and page dots stay still. |
 
 ## System icons: m_systemIcons
 

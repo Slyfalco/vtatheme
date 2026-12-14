@@ -249,8 +249,9 @@ static void analyse(float dt) {
 			db[k] = 3.0103f * log2_(p * (16.0f / (FFT_N * FFT_N)) + 1e-12f); /* full-scale sine ~0 dB */
 			top = db[k] > top ? db[k] : top;
 		}
-		/* gain from the song's own peak: rises at once, falls 4 dB/s */
-		peak_db -= 4.0f * dt;
+		/* gain from the song's own peak: rises at once, falls only 0.15 dB/s, so a light part of
+		 * the song stays lighter than a heavy one instead of being turned up to match it */
+		peak_db -= 0.15f * dt;
 		peak_db = top > peak_db ? top : peak_db < -50.0f ? -50.0f : peak_db;
 		float rise = clamp01(dt * 30.0f), fall = 1.8f * dt;
 		for (int k = 0; k < MUSIC_BARS; k++) {
@@ -259,17 +260,27 @@ static void analyse(float dt) {
 			float c = M.bars[k];
 			M.bars[k] = v > c ? c + (v - c) * rise : (c - fall > v ? c - fall : v);
 		}
+		/* how loud the music is now (0..1, against the song's peak): beats and peaks hit that hard */
+		float loud_bass = 0.0f, loud_all = 0.0f;
+		int n_bass = 0;
+		for (int k = 0; k < MUSIC_BARS; k++) {
+			loud_all += M.bars[k];
+			if (bar_freq_x[k] < 250)
+				loud_bass += M.bars[k], n_bass++;
+		}
+		loud_all = clamp01(2.0f * loud_all / MUSIC_BARS);
+		loud_bass = clamp01(2.0f * (n_bass ? loud_bass / n_bass : 0.0f));
 		/* beat: bass power jumping well over its recent average */
 		bass_avg += (bass_p - bass_avg) * clamp01(dt * 1.5f);
 		if (bass_p > bass_avg * 1.6f && bass_p > bass_prev && t0 - last_beat_us > 280000 && bass_p > 1e-3f) {
-			M.beat = 1.0f;
+			M.beat = loud_bass > M.beat ? loud_bass : M.beat;
 			last_beat_us = t0;
 		}
 		bass_prev = bass_p;
 		/* peak: the whole music's power jumping well over its recent average (any loud hit) */
 		all_avg += (all_p - all_avg) * clamp01(dt * 2.0f);
 		if (all_p > all_avg * 1.5f && all_p > all_prev && t0 - last_peak_us > 150000 && all_p > 1e-3f) {
-			M.peak = 1.0f;
+			M.peak = loud_all > M.peak ? loud_all : M.peak;
 			last_peak_us = t0;
 		}
 		all_prev = all_p;

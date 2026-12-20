@@ -954,6 +954,13 @@ static const vta_anim PLAIN_ANIM = {0, 0, {0, 0, 0, 0}, 0, 1.0f, 0, 1, 0, 0, 0.5
 
 // a: the page's scroll animation (NULL: none), its icon effects fx; tilting: Motion Depth;
 // place_mode/view/grid: Icon Placement; upright: a folder's icons, which rest upright at full size.
+// MusicUI screenShake (fx.c): every home icon moved by the same (x, y) screen pixels (y down), so
+// they shake as one group; the icon container (the page's clip, its edges) stays still.
+static float shake_dx, shake_dy;
+extern "C" void vta_anim_shake(float dx, float dy) {
+	shake_dx = dx, shake_dy = dy;
+}
+
 static void animate(ui::Widget *w, float d, const vta_anim *a, const int *fx, int nfx, bool tilting, int place_mode,
                     PlaceView *view, int grid, bool upright) {
 	Track *t = find_track(w);
@@ -963,8 +970,10 @@ static void animate(ui::Widget *w, float d, const vta_anim *a, const int *fx, in
 		return;
 	t->seen = frame;
 	t->bubble = grid == GRID_HOME && !upright;
-	// only tilting: wait for SceShell's own animations on it (scrolling has always moved them)
-	if (tilting && nfx == 0 && place_mode == PLACE_NONE) {
+	// only tilting or the shake: wait for SceShell's own animations on it (setting a position ends
+	// them: the boot fly-in cut short left page 1's icons off the grid, out of Icon Placement);
+	// scrolling has always moved them
+	if (nfx == 0 && place_mode == PLACE_NONE) {
 		uint32_t busy = busy_mask(w);
 		if (busy) {
 			if (t->modified)
@@ -1025,6 +1034,8 @@ static void animate(ui::Widget *w, float d, const vta_anim *a, const int *fx, in
 		depth_apply(&x);
 
 	float pos[4] = {x.x, x.y - d, t->base_pos[2], t->base_pos[3]};
+	if (grid == GRID_HOME)
+		pos[0] += shake_dx, pos[1] -= shake_dy; /* the shake (Paf's y is up) */
 	float scale[4] = {t->base_scale[0] * x.sx * place_scale, t->base_scale[1] * x.sy * place_scale, t->base_scale[2],
 	                  t->base_scale[3]};
 	float rot[4] = {t->base_rot[0] + x.rx + pl.rx * k, t->base_rot[1] + x.ry + pl.ry * k, t->base_rot[2] + x.rz,
@@ -1756,13 +1767,14 @@ extern "C" void vta_anim_frame(const vta_theme *t) {
 		bool scrolling = a && nifx;
 		bool tilting = depth_moving && near && !edit; // the page at rest too
 		bool placing = place_run && near && page_placeable(icons, n);
+		bool shaking = near && !edit && (shake_dx != 0.0f || shake_dy != 0.0f);
 		// eased in in front of you; already in place coming onto the screen
 		int place_mode = !placing ? PLACE_NONE : (absf(d) > REST_EPSILON ? PLACE_INSTANT : PLACE_EASE);
 		for (int b = 0; b < n; b++) {
 			ui::Widget *bubble = icons->GetChild(b);
 			if (!is_bubble(bubble))
 				continue;
-			if (scrolling || tilting || placing) {
+			if (scrolling || tilting || placing || shaking) {
 				animate(bubble, d, scrolling ? a : NULL, ifx, scrolling ? nifx : 0, tilting, place_mode, &home_view,
 				        GRID_HOME, false); // fades are the card's
 				animated++;

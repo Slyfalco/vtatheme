@@ -36,6 +36,15 @@ int paf_wave_set_speed(float time_step);           /* the wave's motion; < 0 = b
 #define MAX_EFFECTS   32 /* Effect definitions in a theme (fx.c keeps a 32-bit mask of them) */
 #define FX_PER_ENTRY  4 /* effects one background can show at once */
 #define FX_MAX_SPRITES 32 /* particles alive at once, per effect */
+/* a WaveRender's first sparkle layer also has VTA_STARS stars, sprites at the screen's own
+ * resolution: extra specks that flash bright now and then, like the PS3's glinting stars */
+#define VTA_STARS 60
+typedef struct {
+	float x, y; /* in its picture, 0..1 across and down */
+	float a;    /* 0..1, 0 = not shown */
+	float r;    /* its own number 0..1 (tint) */
+	float g;    /* 0..1: how much its highlight faces you now (the glint) */
+} vta_star;
 
 typedef struct {
 	char image[64];  /* m_imageFilePath, as written in theme.xml */
@@ -161,6 +170,7 @@ typedef struct {
 	int pw, ph;        /* picture size */
 	int layers;        /* 1..WR_LAYERS, drawn back to front */
 	int add;           /* blend="add": light adds up where layers cross (one colour ramp, the first layer's) */
+	int intro;         /* intro="psp": the PSP's start-up, once after a boot or theme change (WI_*) */
 	vta_wlayer layer[WR_LAYERS];
 } vta_wavefx;
 
@@ -187,7 +197,70 @@ typedef struct {
 	/* glow / glow2="x y radius r g b": a soft round light added (x, y 0..1 of the area,
 	 * radius a fraction of its width; round on screen); radius 0 = none */
 	float glow[2][6];
+	int intro;         /* its WaveRender's intro (its start-up starts when the sky shows, if first) */
 } vta_skyfx;
+
+/* The PSP's start-up a WaveRender can play (intro="psp"): once per boot / theme load, on a clock
+ * that starts when its sky or wave first shows on the home screen (video.c); then the PSP's idle
+ * wave. The background is there from the start. */
+enum { WI_NONE, WI_PSP };
+typedef struct {
+	float w;    /* 0..1: how much the wave is the PSP's one long wave (else the layers' own shape) */
+	float xc;   /* the start-up wave's crest, across the screen (0..1, runs past 1) */
+	float c;    /* its centre line, down the screen (0 top .. 1 bottom) */
+	float a;    /* its swing, a fraction of the screen's height */
+} vta_intro_k;
+float vta_intro_time(int kind); /* seconds into the start-up of that kind (0 while armed), < 0 none (video.c) */
+void vta_intro_start(int kind); /* its sky or wave is drawn on screen: the clock starts (once per load) */
+void vta_intro_hold(int kind); /* worker: a morph into its wave is still running: its clock waits at 0 */
+void vta_intro_arm(void);       /* a theme loaded: the first intro wave shown plays its start-up */
+void vta_intro_tick(void);      /* each frame: it starts only with the home screen in sight (no lock
+                                 * screen, no app over it) */
+int vta_home_seen(void);        /* the home screen is in sight (page.cpp, main thread) */
+void vta_own_note_short(void);  /* a load failed for lack of memory: try it again later (page.cpp) */
+
+static inline float vta_ramp(float e, float a, float b) {
+	float u = e <= a ? 0.0f : e >= b ? 1.0f : (e - a) / (b - a);
+	return u * u * (3.0f - 2.0f * u);
+}
+/* The PSP's start-up wave, measured from a real PSP booting: its top edge at 8 points across,
+ * every 1/16 s, each frame fitted with one long sine (1.2 screens; within 1-5% of the height).
+ * Every 1/8 s from the first frame the waves show: centre line, swing, crest (it races right
+ * ~1.4 screens, flattening while fastest, then creeps at its normal pace). */
+#define VTA_INTRO_ROWS 25
+static const float vta_intro_c[VTA_INTRO_ROWS] = {0.598f, 0.628f, 0.635f, 0.627f, 0.61f, 0.588f, 0.573f, 0.56f, 0.545f,
+	0.531f, 0.524f, 0.523f, 0.524f, 0.523f, 0.525f, 0.525f, 0.526f, 0.531f, 0.529f, 0.534f, 0.535f, 0.537f, 0.538f, 0.54f, 0.54f};
+static const float vta_intro_a[VTA_INTRO_ROWS] = {0.149f, 0.113f, 0.049f, 0.059f, 0.089f, 0.093f, 0.103f, 0.108f, 0.112f,
+	0.117f, 0.121f, 0.136f, 0.144f, 0.15f, 0.156f, 0.164f, 0.165f, 0.165f, 0.169f, 0.169f, 0.169f, 0.172f, 0.174f, 0.172f, 0.172f};
+static const float vta_intro_x[VTA_INTRO_ROWS] = {0.647f, 0.794f, 0.964f, 1.325f, 1.458f, 1.513f, 1.586f, 1.663f, 1.726f,
+	1.778f, 1.824f, 1.858f, 1.872f, 1.889f, 1.901f, 1.915f, 1.932f, 1.941f, 1.957f, 1.965f, 1.97f, 1.981f, 1.991f, 1.998f, 2.005f};
+#define VTA_PSP_WAVE 1.2f   /* the PSP's wave: its length, in screens */
+#define VTA_PSP_DRIFT 0.05f /* the PSP's idle wave: screens a second it drifts right */
+#define VTA_INTRO_END 4.5f /* the table's 3 s, then 1.5 s settling into the PSP's idle wave */
+
+/* The start-up at e seconds: 1 while it runs, 0 once over (k then the first moment) */
+static inline int vta_intro_at(int kind, float e, vta_intro_k *k) {
+	k->w = 0.0f, k->xc = vta_intro_x[0], k->c = vta_intro_c[0], k->a = vta_intro_a[0];
+	if (e < 0.0f || kind != WI_PSP || e >= VTA_INTRO_END)
+		return 0;
+	float r = e * 8.0f;
+	int i = (int)r;
+	if (i >= VTA_INTRO_ROWS - 1) {
+		/* past the table: it keeps creeping right at the PSP's idle pace (VTA_PSP_DRIFT) */
+		float last = VTA_INTRO_ROWS - 1;
+		k->xc = vta_intro_x[VTA_INTRO_ROWS - 1] + VTA_PSP_DRIFT * (e - last / 8.0f);
+		k->c = vta_intro_c[VTA_INTRO_ROWS - 1], k->a = vta_intro_a[VTA_INTRO_ROWS - 1];
+	} else {
+		float f = r - (float)i;
+		k->xc = vta_intro_x[i] + (vta_intro_x[i + 1] - vta_intro_x[i]) * f;
+		k->c = vta_intro_c[i] + (vta_intro_c[i + 1] - vta_intro_c[i]) * f;
+		k->a = vta_intro_a[i] + (vta_intro_a[i + 1] - vta_intro_a[i]) * f;
+	}
+	/* then the PSP's idle (video.c): the same long wave drifting right, 3/4 of the look, the
+	 * theme's own layers the other 1/4 (it stays lively, never flattens) */
+	k->w = 1.0f - 0.25f * vta_ramp(e, 3.0f, VTA_INTRO_END);
+	return 1;
+}
 
 /* The sky's colour at (fx, fy), 0..1 across / down its area (not clamped) */
 static inline void vta_sky_at(const vta_skyfx *y, float fx, float fy, float *c) {
@@ -257,6 +330,7 @@ typedef struct {
 	vta_wavefx wr;     /* <WaveRender>: our own wave (kind 1, one track) */
 	vta_skyfx sky;     /* a WaveRender's <Sky> (its own effect, see SKY_ID) */
 	int sky_id;        /* a WaveRender with a sky: the sky effect's id (0 = none) */
+	int stars;         /* a WaveRender with sparkle: its sharp specks' sprites (0 or VTA_STARS), after its own */
 } vta_effect;
 
 /* <Music section field band add/> in a CustomWave: the field (up to 4 floats) gets add * value
@@ -416,8 +490,6 @@ typedef struct {
 	int page;     /* home page number (1-based) it shows now */
 } fx_slot;
 int vta_fx_slots(fx_slot out[FX_SLOTS]);                /* page widgets with content */
-void vta_page_shake(void *inner, const float base[2], float dx, float dy); /* page at base + (dx, dy) screen px */
-int vta_page_pos(void *inner, float out[2]);             /* the page's inner widget position, 0 when read */
 void *vta_fx_layer(void *inner, int make);               /* our layer on that page */
 void *vta_fx_sprite(void *layer, int k, void *tex);      /* k-th sprite; made (with tex) if missing and tex given */
 void vta_fx_sprite_set(void *sprite, float x, float y, float size, float rot, const float rgb[3], float a);

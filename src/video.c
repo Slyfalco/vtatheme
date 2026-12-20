@@ -81,6 +81,7 @@ typedef struct vta_video {
 	vta_wavefx mo_from, mo_to, mo_req;
 	float mo_t0, mo_secs, mo_req_secs;
 	int morphing;
+	float psp_off;          /* intro="psp": the idle wave's crest = drift clock + this (set by the start-up) */
 	volatile unsigned mo_seq, mo_seen;
 	vta_wrstate ws;         /* its running state (worker) */
 	char first[PATH_LEN + 80];
@@ -101,9 +102,61 @@ typedef struct vta_video {
 	volatile int target;             /* the third: the worker writes the next frame straight into it */
 	volatile int lock;               /* held by the worker while it writes; SceShell's thread only tries */
 	volatile int done;               /* the frame the worker finished last (-1 none) */
+	vta_star star[VID_PICS][VTA_STARS]; /* each picture's sharp specks (sprites), drawn with it */
 } vta_video;
 
+/* Where the frame drawn into pix puts its sharp specks: that picture's own list. */
+static vta_star *wr_stars_for(vta_video *v, const unsigned char *pix) {
+	for (int k = 0; k < VID_PICS; k++)
+		if (v->pix[k] == pix)
+			return v->star[k];
+	return NULL;
+}
+
+/* The shown picture's sharp specks (SceShell's thread; the worker never writes the shown one). */
+const vta_star *vta_video_stars(vta_video *v) {
+	return v && v->gen ? v->star[v->shown] : NULL;
+}
+
 static vta_video vids[2]; /* at most two videos at once */
+
+/* The start-up clock (vta.h's intro): armed by a theme load, started by the first intro sky or
+ * wave to show, read by SceShell's thread (the sky) and the worker (the wave). */
+static volatile int intro_state; /* 0 none / over, 1 armed, 2 running */
+static volatile int intro_kind;
+static volatile unsigned intro_t0;
+void vta_intro_arm(void) {
+	intro_state = 1;
+}
+/* SceShell's thread, each frame: whether the home screen is in sight, while one waits */
+static volatile int intro_seen; /* the home screen is in sight (SceShell's thread, each frame) */
+void vta_intro_tick(void) {
+	if (intro_state != 1)
+		return;
+	intro_seen = vta_home_seen(); /* asked only while one waits */
+}
+void vta_intro_start(int kind) {
+	if (intro_state != 1 || !kind || !intro_seen)
+		return; /* behind the lock screen (boot) or an app (a theme change in Settings): it waits */
+	intro_kind = kind;
+	intro_t0 = sceKernelGetProcessTimeLow();
+	__sync_synchronize();
+	intro_state = 2;
+}
+void vta_intro_hold(int kind) {
+	if (intro_state == 2 && kind == intro_kind)
+		intro_t0 = sceKernelGetProcessTimeLow();
+}
+float vta_intro_time(int kind) {
+	if (intro_state == 1 && kind)
+		return 0.0f; /* armed: held at its first moment until it shows (no flash of the plain look) */
+	if (intro_state != 2 || kind != intro_kind)
+		return -1.0f;
+	float e = (float)(sceKernelGetProcessTimeLow() - intro_t0) / 1000000.0f;
+	if (e > 30.0f)
+		intro_state = 0; /* long over: never again until the next load */
+	return e;
+}
 
 static unsigned unpacked_bytes(const vta_video *v) {
 	return 1024 + (unsigned)(v->w * v->h);
@@ -283,6 +336,8 @@ typedef struct {
 	float bars[MUSIC_BARS];
 	float rip[WR_LAYERS][WR_RIPPLES]; /* start times (s), < 0 none */
 	float tl[WR_LAYERS];              /* how far each layer has travelled (time x speed) */
+	vta_star *star;                   /* NULL: none; else the first sparkle layer's sharp specks go here */
+	float iw, ixc;                    /* a start-up: how much the curve is its one long wave, its crest */
 } wr_in;
 
 /* How a layer uses the 255 palette entries: S shades (faint .. brightest edge) of each of C
@@ -445,6 +500,7 @@ typedef struct {
 	const float *bars, *rip;
 	float rip_amp;
 	int limit;  /* keep the curve inside the picture column by column (softly) */
+	float iw, ixc; /* the start-up's one long wave: its weight and crest (wr_in) */
 	float pad;  /* the half thickness + glow kept clear of the edges, x the height */
 } wr_curve;
 
@@ -473,6 +529,7 @@ static void curve_begin(wr_curve *c, const vta_wlayer *L, const wr_in *in, int l
 	c->bars = in->bars;
 	c->rip = L->rip_band ? in->rip[l] : NULL;
 	c->rip_amp = L->ripple * 0.5f * c->H;
+	c->iw = in->iw, c->ixc = in->ixc;
 }
 
 /* At column x: the centre line, the curve, the half thickness and the size (tilt) */
@@ -497,6 +554,11 @@ static void curve_at(const wr_curve *c, float x, float *base, float *cy, float *
 		/* sine: two waves (the Vita-like look); other shapes stay mostly themselves */
 		float w1 = L->shape == WS_SINE ? 0.62f : 0.85f;
 		v = w1 * wr_shape(L->shape, c->k1 * x + c->a1) + (1.0f - w1) * wr_sin(c->k2 * x + c->a2);
+	}
+	if (c->iw > 0.0f) {
+		/* the PSP's one long wave, its crest (up) at ixc */
+		float vi = -wr_sin(WR_TWO_PI / VTA_PSP_WAVE * (fx - c->ixc) + 1.5707963f);
+		v += (vi - v) * c->iw;
 	}
 	float b0 = c->H * (L->y + L->rise * (fx - 0.5f));
 	float y = b0 + c->H * c->swing * s * v;
@@ -801,6 +863,7 @@ static void wr_dot(unsigned char *pix, int W, int H, int pitch, float cx, float 
  * it is = clear). Returns the first palette entry left unused. */
 static int wr_draw(const vta_wavefx *g, float t, const wr_in *in, unsigned char *pal, unsigned char *pix, int W, int H,
                    int pitch) {
+	vta_star *stars_out = in->star; /* taken by the first sparkle layer */
 	if (!wr_fall_ready) {
 		for (int i = 0; i <= WR_LUT; i++) {
 			float u = (float)i / 32.0f;
@@ -1018,7 +1081,15 @@ static int wr_draw(const vta_wavefx *g, float t, const wr_in *in, unsigned char 
 			 * slowing (friction), carried a little to the right (wind), fading as they age */
 			int n = 8 * (L->count ? L->count : 10); /* count 64: 512 specks */
 			float tl = in->tl[l];
-			for (int i = 0; i < n; i++) {
+			/* the first sparkle layer also has VTA_STARS more: sharp points drawn as sprites at the
+			 * screen's resolution that flash bright now and then, like the PS3's glinting stars */
+			vta_star *star = stars_out;
+			stars_out = NULL;
+			if (star)
+				for (int i = 0; i < VTA_STARS; i++)
+					star[i].a = 0.0f;
+			int all = n + (star ? VTA_STARS : 0);
+			for (int i = 0; i < all; i++) {
 				unsigned h = (unsigned)(i + 1) * 2654435761u;
 				h ^= h >> 15, h *= 2246822519u, h ^= h >> 13;
 				float r1 = (float)(h & 1023) / 1024.0f, r2 = (float)((h >> 10) & 1023) / 1024.0f;
@@ -1037,8 +1108,28 @@ static int wr_draw(const vta_wavefx *g, float t, const wr_in *in, unsigned char 
 				float y = cy + away * go + 2.0f * wr_sin(tl * (0.25f + 0.2f * r2) + 7.0f * r4);
 				if (x < -4.0f || x > (float)W + 4.0f)
 					continue;
-				/* in quickly, out slowly, twinkling a little */
+				/* in quickly, out slowly */
 				float k = age < 0.05f ? age / 0.05f : 1.0f - (age - 0.05f) / 0.95f;
+				if (i >= n) {
+					/* a star, as the PS3's particles (its PARTICLES settings): a flake that keeps
+					 * spinning under a spotlight with a sharp, strong highlight (specular power 35),
+					 * so it shows dim and flashes bright for a moment each time the highlight
+					 * faces you; it jitters as it drifts (brownian) */
+					float sp = wr_sin(tl * (0.8f + 1.6f * r4) + WR_TWO_PI * r1 + 1.5707963f);
+					float gl = sp > 0.0f ? sp : 0.0f;
+					gl *= gl, gl *= gl, gl *= gl, gl *= gl, gl *= gl; /* ^32 */
+					x += 1.4f * wr_sin(tl * (2.3f + 1.4f * r2) + 9.0f * r3) + 0.8f * wr_sin(tl * (4.1f + r1) + 5.0f * r4);
+					y += 1.4f * wr_sin(tl * (2.0f + 1.5f * r3) + 3.0f * r1) + 0.8f * wr_sin(tl * (3.7f + r4) + 7.0f * r2);
+					gl *= k * 4.0f > 1.0f ? 1.0f : k * 4.0f; /* no glint while it fades in or out */
+					k = k * 1.6f > 1.0f ? 1.0f : k * 1.6f;
+					vta_star *o = &star[i - n];
+					o->x = x / (float)W, o->y = y / (float)H;
+					o->a = (0.4f * k + gl) * (L->alpha > 1.0f ? 1.0f : L->alpha); /* a glint saturates (the PS3's HDR) */
+					o->r = r2;
+					o->g = gl;
+					continue;
+				}
+				/* twinkling a little */
 				k *= 0.75f + 0.25f * wr_sin(tl * (1.5f + 2.0f * r4) + WR_TWO_PI * r1);
 				if (k < 0.04f)
 					continue;
@@ -1116,6 +1207,8 @@ static void wr_music(vta_video *v, float t, wr_in *in) {
 	float dt = t - ws->last_t;
 	dt = dt < 0.0f ? 0.0f : dt > 0.2f ? 0.2f : dt; /* after a skip or the hourly wrap */
 	ws->last_t = t;
+	in->star = NULL;
+	in->iw = 0.0f, in->ixc = 0.0f;
 	for (int i = 0; i < MUSIC_BARS; i++)
 		in->bars[i] = on ? m->bars[i] : 0.0f;
 	for (int l = 0; l < g->layers; l++) {
@@ -1322,11 +1415,57 @@ static int wave_frame(vta_video *v, int f, unsigned char *pal, unsigned char *pi
 		ws->last_t = t;
 		ws->ready = 1;
 	}
+	vta_intro_k k;
+	float mo_u = v->morphing ? vta_ramp(t - v->mo_t0, 0.0f, v->mo_secs) : 1.0f;
+	if (v->morphing && v->wf.intro)
+		vta_intro_hold(v->wf.intro); /* a morph into an intro wave: its start-up begins once it is done */
+	/* intro="psp": the PSP's start-up once, then the PSP's idle wave for good: the same long wave
+	 * drifting right at the PSP's pace (0.05 screens a second; the hourly clock wrap is a whole
+	 * number of waves, so seamless), carrying on from where the start-up left its crest. A morph
+	 * to another page's wave fades it out. */
+	int psp_in = v->wf.intro == WI_PSP, psp_out = v->morphing && !psp_in && v->mo_from.intro == WI_PSP;
+	int intro = 0;
+	if (psp_in || psp_out) {
+		float xi = VTA_PSP_DRIFT * t;
+		xi -= VTA_PSP_WAVE * (float)(int)(xi / VTA_PSP_WAVE);
+		float e = psp_in ? vta_intro_time(WI_PSP) : -1.0f;
+		if (e >= 0.0f && vta_intro_at(WI_PSP, e, &k)) {
+			if (e >= 3.0f)
+				v->psp_off = k.xc - xi; /* past the table it drifts at the idle pace: the idle carries on */
+		} else {
+			vta_intro_at(WI_PSP, VTA_INTRO_END - 0.001f, &k); /* the idle: the start-up's last look */
+			k.xc = xi + v->psp_off;
+		}
+		k.xc -= VTA_PSP_WAVE * (float)(int)(k.xc / VTA_PSP_WAVE);
+		if (v->morphing)
+			k.w *= psp_in ? mo_u : 1.0f - mo_u; /* into it: held at its first moment until done */
+		intro = 1;
+	}
 	wr_in in;
 	wr_music(v, t, &in);
+	if (intro)
+		in.iw = k.w, in.ixc = k.xc;
+	in.star = wr_stars_for(v, pix);
 	unsigned n = (unsigned)(v->w * v->h);
 	sceClibMemset(v->scratch, 0, n);
-	wr_draw(&v->wf, t, &in, pal, v->scratch, v->w, v->h, v->w);
+	const vta_wavefx *g = &v->wf;
+	static vta_wavefx gi; /* the worker's only: the start-up's changed copy */
+	if (intro && k.w > 0.0f) {
+		/* the PSP's wave (its shape: curve_at): its measured centre line and swing (in this area's
+		 * units); each layer keeps its own offset and size from the first */
+		gi = v->wf;
+		float ar_y = g->area[1], ar_h = g->area[3] > 1.0f ? g->area[3] : 544.0f;
+		float yc = (k.c * 544.0f - ar_y) / ar_h, sw = k.a * 544.0f / ar_h;
+		float y0 = v->wf.layer[0].y, h0 = v->wf.layer[0].height > 0.01f ? v->wf.layer[0].height : 0.1f;
+		for (int l = 0; l < gi.layers; l++) {
+			vta_wlayer *L = &gi.layer[l];
+			float y_i = yc + (L->y - y0), h_i = sw * L->height / h0;
+			L->y += (y_i - L->y) * k.w;
+			L->height += (h_i - L->height) * k.w;
+		}
+		g = &gi;
+	}
+	wr_draw(g, t, &in, pal, v->scratch, v->w, v->h, v->w);
 	sceClibMemcpy(pix, v->scratch, n); /* one straight copy into the (uncached) picture */
 	return 0;
 }
@@ -1340,6 +1479,8 @@ void vta_wave_thumb(const vta_wavefx *g, const vta_skyfx *sky, unsigned char *pi
 	for (int l = 0; l < s.layers; l++)
 		s.layer[l].thick *= 1.6f; /* a small picture: thicker ribbons read better */
 	wr_in in;
+	in.star = NULL;
+	in.iw = 0.0f, in.ixc = 0.0f;
 	for (int l = 0; l < WR_LAYERS; l++) {
 		in.ampk[l] = in.glowk[l] = 1.0f;
 		in.colk[l] = 0.0f;

@@ -515,6 +515,7 @@ It's drawn at half resolution and shown at double size. It doesn't need an `imag
 |---|---|---|---|
 | `area` | `"x y w h"` | `0 150 960 320` | All four numbers are needed, w 64..960 and h 32..544, or the default stays. |
 | `blend` | `add` | off | Light adds up where layers cross. |
+| `intro` | `psp` | off | Plays the PSP's start-up once after a boot or theme change, the first time the wave shows on the home screen (after the lock screen): the background is there at once and the wave is one long hump that races right (a whole wave passes in about a second, flattening while it is fastest), slows to a creep by about 2.5 seconds, then carries on as the PSP's idle wave: the same long wave drifting slowly right for good (three quarters of the look; the layers' own shapes the rest, so it stays lively). Its outline is played back from measurements of a real PSP. Swiping to it from another WaveRender page morphs that wave into the start-up's first moment, then the start-up plays. |
 | `layers` | 1..4 | 3 | Only used when there are no `Layer` children. Ignored when out of range. |
 
 The `WaveRender` element also takes every layer attribute below; those are the defaults for all
@@ -583,7 +584,7 @@ black. It takes one more of the 32 effect places; if there's no room left, there
 | `iconPulse` | `"band amount"` | off | The home icons pulse in size. `amount` is clamped to -0.3..0.3. |
 | `iconTint` | `"band amount r g b"` | off | The home icons are tinted towards the colour. `amount` and each colour number are clamped to 0..1; the colour defaults to white. |
 | `statusTint` | `"band amount r g b"` | off | The same for the status bar. |
-| `screenShake` | `"band sensitivity"` | off | The home pages (picture, effects on them and icons) shake. `sensitivity` is clamped to 0..1 (default 0.5); 1 shakes up to 16 pixels. The wave, status bar and page dots stay still. |
+| `screenShake` | `"band sensitivity"` | off | Each home page's icons shake together as one group. `sensitivity` is clamped to 0..1 (default 0.5); 1 shakes up to 16 pixels. The picture, its effects, the wave, status bar and page dots stay still. |
 
 ## System icons: m_systemIcons
 

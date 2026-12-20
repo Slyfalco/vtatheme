@@ -888,6 +888,7 @@ static void parse_wavefx(element *e, vta_wavefx *g) {
 	const char *p = e->body.p;
 	g->layers = 0;
 	g->add = word_attr(a, "blend", "add");
+	g->intro = word_attr(a, "intro", "psp") ? WI_PSP : WI_NONE;
 	while (g->layers < WR_LAYERS && next_element(p, e->body.end, &le)) {
 		p = le.after;
 		if (!name_is(le.name, le.name_end, "Layer"))
@@ -1069,6 +1070,9 @@ static int parse_effect(element *ef, vta_effect *x) {
 	 * it is drawn where the stock wave is: the wave layer, behind the page image. */
 	if (has_wr) {
 		parse_wavefx(&wre, &x->wr);
+		for (int l = 0; l < x->wr.layers; l++)
+			if (x->wr.layer[l].style == WR_SPARKLE)
+				x->stars = VTA_STARS;
 		x->hide_wave = 1;
 		x->attach = 2; /* the wave layer, behind the page image: where the stock wave is (user) */
 		x->stream = 0;
@@ -1116,6 +1120,7 @@ static int parse_effect(element *ef, vta_effect *x) {
 			float m = 0.0f;
 			y->band = band_attr(a, "music", &m, 1);
 			y->amt = m;
+			y->intro = x->wr.intro;
 			x->sky_id = SKY_ID + x->id;
 			/* the sky's area: the whole screen unless set (kept in tracks[1] for theme_load) */
 			float v[4] = {0.0f, 0.0f, 960.0f, 544.0f};

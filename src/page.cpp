@@ -40,6 +40,23 @@ ui::Scene *vta_home_scene(void) {
 	return NULL;
 }
 
+// The home screen is in sight: its scene shown and no lock screen over it (power_manage_plugin's
+// scene A3C0A317, the lock screen engram-vita gives a font). Main thread.
+#define LOCK_SCENE 0xA3C0A317
+extern "C" int vta_home_seen(void) {
+	ui::Scene *home = vta_home_scene();
+	if (!widget(home) || !home->IsVisible())
+		return 0;
+	uint32_t count;
+	DrawOrderElement *scenes = vta_plugin_scene_list("power_manage_plugin", &count);
+	for (uint32_t i = 0; scenes && i < count; i++) {
+		ui::Scene *scene = scenes[i].page;
+		if (widget(scene) && id_of(scene) == LOCK_SCENE && scene->IsVisible())
+			return 0;
+	}
+	return 1;
+}
+
 ui::Widget *vta_find_id(ui::Widget *w, uint32_t id, int depth) {
 	if (!widget(w) || depth > 8)
 		return NULL;
@@ -418,34 +435,6 @@ extern "C" void vta_icons_music(void *inner_p, float scale, const float rgb[3]) 
 	icons->SetColor(math::v4(rgb[0], rgb[1], rgb[2], 1.0f));
 }
 
-// MusicUI screenShake: the page's inner widget (its picture, effect layers and icons) moved off
-// its own position by (dx, dy) screen pixels (y down; Paf's y is up).
-extern "C" int vta_page_pos(void *inner_p, float out[2]) {
-	ui::Widget *inner = (ui::Widget *)inner_p;
-	if (!widget(inner))
-		return -1;
-	out[0] = ((const float *)&inner->m_pos)[0];
-	out[1] = ((const float *)&inner->m_pos)[1];
-	return 0;
-}
-
-extern "C" void vta_page_shake(void *inner_p, const float base[2], float dx, float dy) {
-	ui::Widget *inner = (ui::Widget *)inner_p;
-	if (!widget(inner))
-		return;
-	float z = ((const float *)&inner->m_pos)[2];
-	inner->SetPos(math::v4(base[0] + dx, base[1] - dy, z, 0.0f));
-	// the page's particle layers stay still: moved back by the same amount
-	const uint32_t ids[2] = {FXL_LAYER_ID, FXL_FRONT_ID};
-	for (int i = 0; i < 2; i++) {
-		ui::Widget *l = vta_child_id(inner, ids[i]);
-		if (l) {
-			float lz = ((const float *)&l->m_pos)[2];
-			l->SetPos(math::v4(-dx, dy, lz, 0.0f));
-		}
-	}
-}
-
 // ---- more of the UI following the music (0.12e) ----
 // The status bar is indicator_plugin's (SceShell's plugin list). statusTint colours every one of
 // its scenes (SetColor on the scene), white puts it back.
@@ -550,9 +539,12 @@ extern "C" void *vta_tex_load_png(const char *path, int max_bytes, int *w, int *
 			long after = vta_pool_free();
 			if (after >= 0 && after < FX_POOL_SPARE) {
 				vta_tex_destroy(s);
+				vta_own_note_short(); /* the pool is low for now: tried again once pages free theirs */
 			} else {
 				tex = s;
 			}
+		} else if (r < 0) {
+			vta_own_note_short(); /* Paf's decoder short of memory for now (a broken file gives up later) */
 		}
 	}
 	sceKernelFreeMemBlock(blk);
@@ -784,6 +776,7 @@ extern "C" void *vta_tex_load_own(const char *path, void **handle, int frames, i
 					paf_surface_release(s);
 				if (!into)
 					own_free(p); /* a frame's block stays: it holds the earlier frames */
+				own_short = 1; /* short of memory for now, most likely (a broken file gives up later) */
 			}
 		}
 	}

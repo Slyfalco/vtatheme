@@ -110,8 +110,10 @@ SceUID vta_read_file(const char *path, int max, const char *name, int extra, voi
 		return -1;
 	*size = (int)st.st_size;
 	SceUID blk = sceKernelAllocMemBlock(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, (*size + extra + 0xFFF) & ~0xFFF, NULL);
-	if (blk < 0)
+	if (blk < 0) {
+		vta_own_note_short(); /* SceShell short of memory for a moment: the caller tries again */
 		return -1;
+	}
 	*buf = NULL;
 	if (sceKernelGetMemBlockBase(blk, buf) < 0) {
 		sceKernelFreeMemBlock(blk);

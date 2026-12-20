@@ -57,6 +57,7 @@ int vta_loader_poll(void *owner, int *first_failed);
 void vta_loader_forget(void *owner);
 void vta_video_close(vta_video *v);
 int vta_video_frame(vta_video *v, float t);
+const vta_star *vta_video_stars(vta_video *v);
 int vta_video_morph(vta_video *v, const vta_wavefx *g, float secs);
 int vta_fx_bg_order(int kind, int sub);
 void vta_fx_bg_follow(void);
@@ -98,6 +99,8 @@ typedef struct slot_state {
 	int gone_hid;                          /* ...and their sprites already hidden */
 	int gone_wait;                         /* frames before hiding them (the new slot's are up by then) */
 	float load_wait;                       /* seconds waited for its pictures before fading in */
+	int star_tex;                          /* WaveRender sharp specks (bits by j): their sprites have the dot */
+	unsigned long long star_off[FX_PER_ENTRY]; /* ...and which are hidden already (bit m; no Paf calls) */
 	struct slot_state *over;               /* held: the new page's slot fading in over it */
 	int hold_full;                         /* wave layer, no dip: stays at full until the new page is in */
 	float hold_t;                          /* at this clock time (one renderer at a time: no lag) */
@@ -116,6 +119,8 @@ static void *ftex[MAX_EFFECTS][FX_FRAMES]; /* animated effects: every frame (fte
 static int tex_frames[MAX_EFFECTS];  /* frames loaded (animated effects; 0 otherwise) */
 static vta_video *vid[MAX_EFFECTS];  /* video effects (.vtv): their stream; ftex holds its pictures */
 static unsigned int tex_retry_us[MAX_EFFECTS]; /* a load that lacked memory: try again from then */
+static unsigned char tex_tries[MAX_EFFECTS];    /* such tries in a row (a file that never loads stops) */
+#define TEX_TRIES 50                            /* ~10 s of tries, 0.2 s apart */
 static unsigned int room_until;      /* a page waits for memory: free old pages' pictures quickly */
 #define ROOM_WAIT_US  1500000
 #define RETRY_US      200000
@@ -206,6 +211,25 @@ static void *placeholder_tex(void) {
 			vta_tex_copy(placeholder, px, 4);
 	}
 	return placeholder;
+}
+
+/* A sharp speck: 8x8 drawn 8 pixels wide on whole pixels (one texel each, nothing smeared): a solid
+ * 2x2 core and a soft glow round it (the PS3's glare on its bright glints; faint while it's dim). */
+static void *star_tex(void) {
+	static void *dot;
+	if (!dot) {
+		static unsigned int px[64];
+		for (int y = 0; y < 8; y++)
+			for (int x = 0; x < 8; x++) {
+				float dx = (float)x - 3.5f, dy = (float)y - 3.5f, d = __builtin_sqrtf(dx * dx + dy * dy);
+				float h = d < 0.8f ? 1.0f : d > 4.0f ? 0.0f : 0.5f * (1.0f - (d - 0.7f) / 3.3f) * (1.0f - (d - 0.7f) / 3.3f);
+				px[y * 8 + x] = 0x00FFFFFFu | ((unsigned)(h * 255.0f) << 24); /* R G B A bytes */
+			}
+		dot = vta_tex_create(8, 8, NULL);
+		if (dot)
+			vta_tex_copy(dot, px, 8);
+	}
+	return dot;
 }
 
 /* DDS / GXT pictures (stored GPU formats) are the big ones: backdrops, patterns. */
@@ -368,9 +392,11 @@ static void settle(int i) {
 	if (tex[i]) {
 		tex_state[i] = 1;
 		tex_retry_us[i] = 0;
+		tex_tries[i] = 0;
 		return;
 	}
-	if (vta_own_take_short()) {
+	if (vta_own_take_short() && tex_tries[i] < TEX_TRIES) {
+		tex_tries[i]++;
 		tex_state[i] = 0;
 		tex_retry_us[i] = (now + RETRY_US) | 1;
 		room_until = (now + ROOM_WAIT_US) | 1;
@@ -977,15 +1003,19 @@ static void *sprite_for(slot_state *s, int j, void *layer, int i, void *t, int *
 /* A tiling picture (tile="1"): the first track's keys give the tile's size, alpha, colour and
  * place; scroll="vx vy" moves the tiling. As many sprites as it takes to fill the screen with
  * one tile to spare each way (at most FX_MAX_SPRITES: tiles must not be tiny). */
-static void draw_tiled(slot_state *s, int j, const vta_effect *e, void *t, void *layer, int base, int *budget) {
+/* 1 when its sprites were given t this frame (0: nothing drawn, e.g. still faded out; the sprites
+ * keep whatever picture they had, so the slot must not count it as given: 2026-12-20, a page reusing
+ * another page's sprites showed its tiles with the wrong picture for good) */
+static int draw_tiled(slot_state *s, int j, const vta_effect *e, void *t, void *layer, int base, int *budget) {
 	static const float white[3] = {1, 1, 1};
 	vta_key v;
 	int on = t && e->track_count && track_at(&e->tracks[0], s->tt[j], e->prewarm, &v);
 	float a = on ? v.alpha * jfade(s, j) * pulse_alpha(e) : 0.0f;
-	int used = 0;
+	int used = 0, given = 0;
 	if (on && a > 0.003f && v.w >= 8.0f && v.h >= 8.0f) {
 		int cols = (int)(960.0f / v.w) + 2, rows = (int)(544.0f / v.h) + 2;
 		if (cols * rows <= e->max) {
+			given = 1;
 			float left = wrap(v.x - v.w * 0.5f + e->scroll[0] * s->tt[j], v.w) - v.w;
 			float top = wrap(v.y - v.h * 0.5f + e->scroll[1] * s->tt[j], v.h) - v.h;
 			for (int r = 0; r < rows; r++)
@@ -1011,6 +1041,7 @@ static void draw_tiled(slot_state *s, int j, const vta_effect *e, void *t, void 
 			vta_fx_sprite_set(sp, 0, 0, 1, 0, white, 0.0f);
 		q->shown = 0;
 	}
+	return given;
 }
 
 /* A music visualizer (kind 2): one stretched picture per bar, the 16 bands spread over them. */
@@ -1042,13 +1073,17 @@ static void draw_bars(slot_state *s, int j, const vta_effect *e, void *t, void *
 	}
 }
 
+/* The WaveRender sprite just placed (draw_tracks): its strength and place, for its sharp specks. */
+static float star_a;
+static vta_key star_v;
+
 /* Draws one track effect (j) of a slot: one sprite per copy of each track. */
-static void draw_tracks(slot_state *s, int j, const vta_effect *e, void *t, void *layer, int base, int *budget) {
+/* 1 when the sprites were given t (see draw_tiled) */
+static int draw_tracks(slot_state *s, int j, const vta_effect *e, void *t, void *layer, int base, int *budget) {
 	static const float white[3] = {1, 1, 1};
-	if (e->tile) {
-		draw_tiled(s, j, e, t, layer, base, budget);
-		return;
-	}
+	star_a = 0.0f;
+	if (e->tile)
+		return draw_tiled(s, j, e, t, layer, base, budget);
 	int k = 0;
 	for (int ti = 0; ti < e->track_count; ti++) {
 		const vta_track *tr = &e->tracks[ti];
@@ -1078,15 +1113,74 @@ static void draw_tracks(slot_state *s, int j, const vta_effect *e, void *t, void
 			}
 			float ps = pulse_size(e);
 			vta_fx_z(tr->z);
-			if (e->wr.on || e->sky.on)
+			if (e->wr.on || e->sky.on) {
 				a *= wr_gate; /* never together with the stock wave */
+				if (a > 0.01f)
+					vta_intro_start(e->wr.on ? e->wr.intro : e->sky.intro); /* on screen: its start-up begins */
+			}
 			if (e->sky.on)
 				sky_music(s->fx[j]);
+			if (e->wr.on)
+				star_a = a * pulse_alpha(e), star_v = v;
 			vta_fx_sprite_set_wh(sp, v.x, v.y, v.w * ps, v.h * ps, -v.rot * DEG, v.color, a * pulse_alpha(e));
 			vta_fx_z(0.0f);
 			q->shown = 1;
 		}
 	}
+	return 1;
+}
+
+/* A WaveRender's sharp specks (e->stars sprites from base, right after its own): where its worker
+ * drew them into the picture shown now, as points at the screen's resolution, with its sprite. */
+static void draw_stars(slot_state *s, int j, const vta_effect *e, void *layer, int base, int *budget) {
+	static const float white[3] = {1, 1, 1};
+	void *dot = star_tex();
+	const vta_star *st = vid[s->fx[j]] ? vta_video_stars(vid[s->fx[j]]) : NULL;
+	int sl = 0;
+	for (int l = 0; l < e->wr.layers; l++)
+		if (e->wr.layer[l].style == WR_SPARKLE) {
+			sl = l;
+			break;
+		}
+	float col[3]; /* the layer's colour, near white (a glint) */
+	for (int c = 0; c < 3; c++)
+		col[c] = 0.55f + 0.45f * e->wr.layer[sl].color[c];
+	int retex = !(s->star_tex & (1 << j));
+	if (retex)
+		s->star_off[j] = 0; /* not known: set each once */
+	for (int m = 0; m < e->stars; m++) {
+		void *sp = vta_fx_sprite(layer, base + m, NULL);
+		if (!sp) {
+			if (!dot || *budget <= 0)
+				return; /* made in order: none past this one either (yet) */
+			(*budget)--;
+			sp = vta_fx_sprite(layer, base + m, dot);
+			if (!sp)
+				return;
+		} else if (retex && dot) {
+			vta_fx_sprite_tex(sp, dot);
+		}
+		float a = st ? st[m].a * star_a : 0.0f;
+		unsigned long long bit = 1ull << m;
+		if (a < 0.01f) {
+			if (!(s->star_off[j] & bit))
+				vta_fx_sprite_set(sp, 0, 0, 1, 0, white, 0.0f);
+			s->star_off[j] |= bit;
+			continue;
+		}
+		s->star_off[j] &= ~bit;
+		float x = star_v.x + (st[m].x - 0.5f) * star_v.w, y = star_v.y + (st[m].y - 0.5f) * star_v.h;
+		x = (float)(int)(x + 0.5f), y = (float)(int)(y + 0.5f); /* on whole pixels: sharp */
+		/* a glint goes white with the flake's iridescent tint (gold / pale blue / pink) */
+		static const float tint[3][3] = {{1.0f, 0.86f, 0.55f}, {0.78f, 0.88f, 1.0f}, {1.0f, 0.8f, 0.9f}};
+		const float *tn = tint[(int)(st[m].r * 2.999f)];
+		float g = st[m].g, c[3];
+		for (int i = 0; i < 3; i++)
+			c[i] = col[i] + (tn[i] - col[i]) * g;
+		vta_fx_sprite_set(sp, x, y, 8.0f + 8.0f * g, 0.0f, c, a > 1.0f ? 1.0f : a); /* its glare grows as it flashes */
+	}
+	if (dot)
+		s->star_tex |= 1 << j;
 }
 
 /* Draws one slot: makes sprites as needed (a few per frame), gives them this page's pictures
@@ -1105,7 +1199,7 @@ static void draw_pass(slot_state *s, void *layer, int *budget, int front) {
 			 * with neither slot's showing (0.17b: a flicker) */
 			if (!(s->gone_hid & (1 << j)) && s->gone_wait <= 0) {
 				static const float white[3] = {1, 1, 1};
-				for (int k = 0; k < e->max; k++) {
+				for (int k = 0; k < e->max + e->stars; k++) {
 					void *sp = vta_fx_sprite(layer, base + k, NULL);
 					if (!sp)
 						break;
@@ -1113,8 +1207,9 @@ static void draw_pass(slot_state *s, void *layer, int *budget, int front) {
 					vta_fx_sprite_tex(sp, placeholder_tex());
 				}
 				s->gone_hid |= 1 << j;
+				s->star_tex &= ~(1 << j);
 			}
-			base += e->max;
+			base += e->max + e->stars;
 			continue;
 		}
 		void *t = effect_tex(s->fx[j]);
@@ -1144,13 +1239,16 @@ static void draw_pass(slot_state *s, void *layer, int *budget, int front) {
 			t = ftex[s->fx[j]][f];
 		}
 		if (e->kind >= 1) {
+			int given = 1;
 			if (e->kind == 2)
 				draw_bars(s, j, e, t, layer, base, budget);
 			else
-				draw_tracks(s, j, e, t, layer, base, budget);
-			if (t)
+				given = draw_tracks(s, j, e, t, layer, base, budget);
+			if (t && given)
 				s->textured |= 1 << j;
-			base += e->max;
+			if (e->stars)
+				draw_stars(s, j, e, layer, base + e->max, budget);
+			base += e->max + e->stars;
 			continue;
 		}
 		for (int k = 0; k < e->max; k++) {
@@ -1285,6 +1383,7 @@ static void park(slot_state *s, void *layer) {
 		for (int k = 0; k < FX_MAX_SPRITES; k++)
 			s->p[j][k].alive = s->p[j][k].shown = 0;
 	s->textured = 0;
+	s->star_tex = 0; /* its specks have the placeholder now: the dot again when back */
 	s->parked = 1;
 }
 
@@ -1342,6 +1441,7 @@ static void free_unused_pictures(unsigned int now) {
 
 static void fx_cb(void *arg) {
 	(void)arg;
+	vta_intro_tick();
 	loads_this_frame = 0;
 	if (!T)
 		return;
@@ -1516,14 +1616,13 @@ static void status_follow_music(int reset) {
 		last[c] = reset ? -1.0f : rgb[c];
 }
 
-/* MusicUI screenShake: the pages (picture, icons) shake with the music; their particles, the wave
- * behind, the status bar and the page dots stay. A rumble of four sines (the same in the app's
- * simulator), SHAKE_PX at full music and sensitivity 1. Each page's own position is kept and
- * put back when the shake stops or the widget shows another page. */
+/* MusicUI screenShake: the home icons shake with the music as one group (anim.cpp moves each by
+ * the same amount); the page, its picture and edges, its effects, the wave behind, the status bar
+ * and the page dots stay. A rumble of four sines (the same in the app's simulator), SHAKE_PX at
+ * full music and sensitivity 1; the icons go back to their places when it stops. */
 #define SHAKE_PX 16.0f
-static void *shake_inner[FX_SLOTS];
-static float shake_base[FX_SLOTS][2];
-static void shake_follow_music(const fx_slot *sl, int n, int reset) {
+void vta_anim_shake(float dx, float dy);
+static void shake_follow_music(int reset) {
 	static int driven;
 	int on = T && T->ui_shake_band && !reset && vta_music_on(VTA_MUSIC_EFFECTS);
 	if (!on && !driven)
@@ -1536,43 +1635,13 @@ static void shake_follow_music(const fx_slot *sl, int n, int reset) {
 		dx = a * (0.6f * vta_sinf(tau * 13.1f * t) + 0.4f * vta_sinf(tau * 21.7f * t + 1.3f));
 		dy = a * (0.6f * vta_sinf(tau * 15.3f * t + 0.7f) + 0.4f * vta_sinf(tau * 19.9f * t + 2.1f));
 	}
-	/* widgets no longer listed (or showing another page): their own position back */
-	for (int j = 0; j < FX_SLOTS; j++) {
-		if (!shake_inner[j])
-			continue;
-		int still = 0;
-		for (int i = 0; i < n && i < FX_SLOTS; i++)
-			if (sl[i].inner == shake_inner[j])
-				still = 1;
-		if (!still || !on) {
-			vta_page_shake(shake_inner[j], shake_base[j], 0.0f, 0.0f);
-			shake_inner[j] = NULL;
-		}
-	}
+	vta_anim_shake(dx, dy); /* 0: the icons go back to their own places */
 	driven = on;
-	if (!on)
-		return;
-	for (int i = 0; i < n && i < FX_SLOTS; i++) {
-		int j = -1, free_j = -1;
-		for (int k = 0; k < FX_SLOTS; k++) {
-			if (shake_inner[k] == sl[i].inner)
-				j = k;
-			else if (!shake_inner[k] && free_j < 0)
-				free_j = k;
-		}
-		if (j < 0) {
-			if (free_j < 0 || vta_page_pos(sl[i].inner, shake_base[free_j]) != 0)
-				continue;
-			j = free_j;
-			shake_inner[j] = sl[i].inner;
-		}
-		vta_page_shake(shake_inner[j], shake_base[j], dx, dy);
-	}
 }
 
 static void icons_follow_music(const fx_slot *sl, int n, int reset) {
 	status_follow_music(reset);
-	shake_follow_music(sl, n, reset);
+	shake_follow_music(reset);
 	static int driven; /* icons were being moved: switched off, they go back to normal once */
 	int on = T && (T->ui_pulse_band || T->ui_tint_band) && !reset && vta_music_on(VTA_MUSIC_ICONS);
 	if (!on && !reset && !driven)
@@ -1641,12 +1710,15 @@ void fx_theme_changed(const vta_theme *t) {
 			tex_frames[i] = 0;
 			tex_state[i] = 0;
 			tex_idle_us[i] = 0;
+			tex_tries[i] = 0;
 			vta_loader_forget(&tex_state[i]); /* a size still being read */
 		}
 		for (int i = 0; i < MAX_EFFECTS; i++) {
 			hdr_job[i] = hdr_done[i] = hdr_w[i] = hdr_h[i] = tex_loading[i] = 0;
 		}
 	}
+	if (t)
+		vta_intro_arm(); /* a boot or another theme: an intro wave plays its start-up once */
 	int wave_music = 0;
 	for (int i = 0; t && i < t->wave_count; i++)
 		wave_music |= t->waves[i].music_count > 0;

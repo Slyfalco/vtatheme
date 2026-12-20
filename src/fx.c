@@ -426,7 +426,7 @@ static void load_async(int i, const char *path) {
 
 /* A WaveRender's sky (<Sky>): an 8x64 gradient (topmenu's pool: ~2 KB) stretched over its area;
  * brighter with its music band (the pixels copied in again only when that changes). */
-#define SKY_W 8
+#define SKY_W 16 /* wide enough for a round glow (stretched smoothly) */
 #define SKY_H 64
 static float sky_k[MAX_EFFECTS];
 /* sky morph: the colours blend from another sky's (as last shown) over the switch */
@@ -452,6 +452,9 @@ static const vta_skyfx *sky_params(int i, vta_skyfx *tmp) {
 		tmp->bottom[n] = sky_from[i].bottom[n] + (to->bottom[n] - sky_from[i].bottom[n]) * u;
 	}
 	tmp->at = sky_from[i].at + (to->at - sky_from[i].at) * u;
+	for (int g = 0; g < 2; g++)
+		for (int n = 0; n < 6; n++)
+			tmp->glow[g][n] = sky_from[i].glow[g][n] + (to->glow[g][n] - sky_from[i].glow[g][n]) * u;
 	return tmp;
 }
 static int sky_fill(int i, float k) {
@@ -461,17 +464,14 @@ static int sky_fill(int i, float k) {
 	sky_cur[i] = *y;
 	sky_cur_ok[i] = 1;
 	for (int r = 0; r < SKY_H; r++) {
-		float f = (float)r / (float)(SKY_H - 1), c[3];
-		for (int n = 0; n < 3; n++) {
-			float v = f < y->at ? y->top[n] + (y->horizon[n] - y->top[n]) * (f / y->at)
-			                    : y->horizon[n] + (y->bottom[n] - y->horizon[n]) * ((f - y->at) / (1.0f - y->at));
-			v *= k;
-			c[n] = clamp01(v);
-		}
-		unsigned int p = (unsigned int)(c[0] * 255.0f) | (unsigned int)(c[1] * 255.0f) << 8 |
-		                 (unsigned int)(c[2] * 255.0f) << 16 | 0xFF000000u;
-		for (int q = 0; q < SKY_W; q++)
+		float f = (float)r / (float)(SKY_H - 1);
+		for (int q = 0; q < SKY_W; q++) {
+			float c[3];
+			vta_sky_at(y, ((float)q + 0.5f) / (float)SKY_W, f, c);
+			unsigned int p = (unsigned int)(clamp01(c[0] * k) * 255.0f) | (unsigned int)(clamp01(c[1] * k) * 255.0f) << 8 |
+			                 (unsigned int)(clamp01(c[2] * k) * 255.0f) << 16 | 0xFF000000u;
 			px[r * SKY_W + q] = p;
+		}
 	}
 	sky_k[i] = k;
 	return vta_tex_copy(tex[i], px, SKY_W);
@@ -1516,7 +1516,7 @@ static void status_follow_music(int reset) {
 		last[c] = reset ? -1.0f : rgb[c];
 }
 
-/* MusicUI screenShake: the pages (picture, effects on them, icons) shake with the music; the wave
+/* MusicUI screenShake: the pages (picture, icons) shake with the music; their particles, the wave
  * behind, the status bar and the page dots stay. A rumble of four sines (the same in the app's
  * simulator), SHAKE_PX at full music and sensitivity 1. Each page's own position is kept and
  * put back when the shake stops or the widget shows another page. */

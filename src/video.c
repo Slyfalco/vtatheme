@@ -100,6 +100,7 @@ typedef struct vta_video {
 	volatile int shown, before;      /* picture shown now and the one before it (the GPU may still draw it) */
 	volatile int target;             /* the third: the worker writes the next frame straight into it */
 	volatile int lock;               /* held by the worker while it writes; SceShell's thread only tries */
+	volatile int done;               /* the frame the worker finished last (-1 none) */
 } vta_video;
 
 static vta_video vids[2]; /* at most two videos at once */
@@ -264,7 +265,7 @@ static int png_decode(png_dec *d, const unsigned char *data, unsigned n, int w, 
 #define WR_TWO_PI 6.2831853f
 
 static float wr_sin(float x) {
-	x = x - WR_TWO_PI * (float)(int)(x / WR_TWO_PI);
+	x = x - WR_TWO_PI * (float)(int)(x * (1.0f / WR_TWO_PI)); /* a multiply: a divide is slow on the Vita */
 	if (x < 0.0f)
 		x += WR_TWO_PI;
 	if (x > 3.14159265f)
@@ -410,6 +411,8 @@ static void wave_palette(const vta_wavefx *g, const wr_lay *lay, const wr_in *in
 #define WR_LUT 128
 static float wr_fall[WR_LUT + 1];
 static int wr_fall_ready;
+/* 2^20 / n for a length of n/16 pixels (n 16..1023): a strip's light per pixel without a divide */
+static int wr_rcp[1024];
 
 static float wr_frac(float x) {
 	return x - (float)(int)x + (x < 0.0f && x != (float)(int)x ? 1.0f : 0.0f);
@@ -563,6 +566,50 @@ static int wr_cpos(const wr_lay *ly, float x, int W) {
 	return ly->C > 1 ? (int)(x / (float)W * (float)(ly->C - 1) * 16.0f) : 0;
 }
 
+/* wr_put for one column, with what is the same all the way down worked out once: the dither
+ * rows for this x, the colour step and whether it sits between two. Same pixels as wr_put. */
+typedef struct {
+	const wr_lay *ly;
+	const unsigned char *pal;
+	int S, base, ci, cp, between;
+	unsigned char bq[4], bc[4]; /* by y & 3: the shade's and the colour's dither */
+} wr_col;
+
+static inline void wr_col_begin(wr_col *k, const wr_lay *ly, int cp, int x, const unsigned char *pal) {
+	k->ly = ly, k->pal = pal, k->S = ly->S, k->base = ly->base, k->cp = cp;
+	k->ci = cp >> 4, k->between = cp & 15;
+	for (int j = 0; j < 4; j++) {
+		k->bq[j] = ly->S < 48 ? wr_bayer[j][x & 3] : 0; /* 48+ shades: smooth as is */
+		k->bc[j] = wr_bayer[(x + 2) & 3][(j + 1) & 3];
+	}
+}
+
+/* not for blend="add" (its callers add the light themselves) */
+static inline void wr_col_put(const wr_col *k, unsigned char *o, int q16, int y) {
+	if (q16 < -16)
+		return;
+	int q = (q16 + k->bq[y & 3]) >> 4;
+	if (q < 0)
+		return;
+	q = q >= k->S ? k->S - 1 : q;
+	int ci = k->ci;
+	if (k->between) {
+		ci = (k->cp + k->bc[y & 3]) >> 4;
+		ci = ci >= k->ly->C ? k->ly->C - 1 : ci < 0 ? 0 : ci;
+	}
+	int idx = k->base + ci * k->S + q;
+	if (*o && k->pal[4 * *o + 3] > k->pal[4 * idx + 3])
+		return;
+	*o = (unsigned char)idx;
+}
+
+static inline void wr_add(unsigned char *o, int q16) {
+	if (q16 < -16)
+		return;
+	int v = *o + ((q16 + 16) >> 4); /* light adds up */
+	*o = (unsigned char)(v > 255 ? 255 : v);
+}
+
 /* One column of a ribbon / line / fill at centre cy (half thickness h, glow width gw) */
 static void wr_column(unsigned char *pix, int x, int W, int H, int pitch, int style, float cy, float h, float gw,
                       const wr_lay *ly, const unsigned char *pal) {
@@ -578,6 +625,9 @@ static void wr_column(unsigned char *pix, int x, int W, int H, int pitch, int st
 	y0 = y0 < 0 ? 0 : y0;
 	y1 = y1 > H ? H : y1;
 	unsigned char *o = pix + x + y0 * pitch;
+	wr_col col;
+	wr_col_begin(&col, ly, cp, x, pal);
+	const short *qi = ly->qi, *qo = ly->qo;
 	/* fixed point (16.16): the distance below the curve x k, stepping by k a row */
 	int dk = (int)(((float)y0 + 0.5f - cy) * k * 65536.0f), step = (int)(k * 65536.0f);
 	if (style == WR_FILL || style == WR_FILL_UP) {
@@ -586,16 +636,29 @@ static void wr_column(unsigned char *pix, int x, int W, int H, int pitch, int st
 		for (int y = y0; y < y1; y++, o += pitch, dk += step) {
 			int i = (dk < 0 ? -dk : dk) >> 16;
 			i = i > WR_LUT ? WR_LUT : i;
-			wr_put(o, ly, dk >= 0 ? ly->qi[i] : ly->qo[i], cp, x, y, pal);
+			int q16 = dk >= 0 ? qi[i] : qo[i];
+			if (ly->add)
+				wr_add(o, q16);
+			else
+				wr_col_put(&col, o, q16, y);
 		}
 		return;
 	}
 	int hk = (int)(h * k * 65536.0f);
+	if (ly->add) {
+		for (int y = y0; y < y1; y++, o += pitch, dk += step) {
+			int t = (dk < 0 ? -dk : dk) - hk; /* < 0 inside the ribbon */
+			int i = (t < 0 ? -t : t) >> 16;
+			i = i > WR_LUT ? WR_LUT : i;
+			wr_add(o, t < 0 ? qi[i] : qo[i]);
+		}
+		return;
+	}
 	for (int y = y0; y < y1; y++, o += pitch, dk += step) {
 		int t = (dk < 0 ? -dk : dk) - hk; /* < 0 inside the ribbon */
 		int i = (t < 0 ? -t : t) >> 16;
 		i = i > WR_LUT ? WR_LUT : i;
-		wr_put(o, ly, t < 0 ? ly->qi[i] : ly->qo[i], cp, x, y, pal);
+		wr_col_put(&col, o, t < 0 ? qi[i] : qo[i], y);
 	}
 }
 
@@ -619,6 +682,8 @@ static void sheet_tables(const vta_wlayer *L, const wr_lay *ly, wr_sheet_tab *st
 static void wr_sheet_column(unsigned char *pix, int x, int W, int H, int pitch, float cy, float wid, float bright,
                             const vta_wlayer *L, const wr_lay *ly, const wr_sheet_tab *st, const unsigned char *pal) {
 	int cp = wr_cpos(ly, (float)x, W);
+	wr_col col;
+	wr_col_begin(&col, ly, cp, x, pal);
 	wid = wid < 0.5f ? 0.5f : wid;
 	float gw = 1.0f + 0.12f * wid, k = 32.0f / gw;
 	float S16 = (float)ly->S * 16.0f, body = L->alpha * bright * S16;
@@ -648,7 +713,10 @@ static void wr_sheet_column(unsigned char *pix, int x, int W, int H, int pitch, 
 			v += (st->edge[i] * eb) >> 8;
 		if (v < 16)
 			continue; /* under one step of light */
-		wr_put(o, ly, v - 16, cp, x, y, pal);
+		if (ly->add)
+			wr_add(o, v - 16);
+		else
+			wr_col_put(&col, o, v - 16, y);
 	}
 	int n = L->strands;
 	if (!n)
@@ -664,8 +732,12 @@ static void wr_sheet_column(unsigned char *pix, int x, int W, int H, int pitch, 
 			if (i >= WR_LUT)
 				continue;
 			int v = st->strand[i];
-			if (v >= 16)
-				wr_put(pix + x + y * pitch, ly, v - 16, cp, x, y, pal);
+			if (v < 16)
+				continue;
+			if (ly->add)
+				wr_add(pix + x + y * pitch, v - 16);
+			else
+				wr_col_put(&col, pix + x + y * pitch, v - 16, y);
 		}
 	}
 }
@@ -689,10 +761,23 @@ static void wr_bar_column(unsigned char *pix, int x, int W, int H, int pitch, fl
 }
 
 /* A round glowing dot (brightest in the middle, half bright at r + gw) at (cx, cy) */
-static void wr_dot(unsigned char *pix, int W, int H, int pitch, float cx, float cy, float r, float gw,
+/* bright 0..1 dims the dot: its light starts further down the fall-off, where it is that bright */
+static void wr_dot(unsigned char *pix, int W, int H, int pitch, float cx, float cy, float r, float gw, float bright,
                    const wr_lay *ly, const unsigned char *pal) {
 	float k = 32.0f / (r + gw), reach = r + 3.0f * gw;
-	int cp = wr_cpos(ly, cx, W);
+	int cp = wr_cpos(ly, cx, W), add = 0;
+	if (bright < 1.0f) {
+		/* the first step no brighter than bright (the table only falls): halving, 7 looks */
+		int lo = 0, hi = WR_LUT;
+		while (lo < hi) {
+			int mid = (lo + hi) >> 1;
+			if (wr_fall[mid] > bright)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		add = lo;
+	}
 	int x0 = (int)(cx - reach), x1 = (int)(cx + reach) + 1, y0 = (int)(cy - reach), y1 = (int)(cy + reach) + 1;
 	x0 = x0 < 0 ? 0 : x0;
 	x1 = x1 > W ? W : x1;
@@ -705,7 +790,7 @@ static void wr_dot(unsigned char *pix, int W, int H, int pitch, float cx, float 
 			float dx = (float)x + 0.5f - cx, d2 = dx * dx + dy * dy;
 			if (d2 > reach * reach)
 				continue;
-			int i = (int)(__builtin_sqrtf(d2) * k);
+			int i = (int)(__builtin_sqrtf(d2) * k) + add;
 			i = i > WR_LUT ? WR_LUT : i;
 			wr_put(o, ly, ly->qo[i], cp, x, y, pal);
 		}
@@ -721,6 +806,8 @@ static int wr_draw(const vta_wavefx *g, float t, const wr_in *in, unsigned char 
 			float u = (float)i / 32.0f;
 			wr_fall[i] = 1.0f / (1.0f + u * u * u * u);
 		}
+		for (int n = 1; n < 1024; n++)
+			wr_rcp[n] = (1 << 20) / n;
 		wr_fall_ready = 1;
 	}
 	wr_lay lay[WR_LAYERS];
@@ -748,7 +835,216 @@ static int wr_draw(const vta_wavefx *g, float t, const wr_in *in, unsigned char 
 				curve_at(&c, x, &b0, &cy, &h, &s);
 				float r = h < 1.0f ? 1.0f : h, gw = (1.2f + 0.3f * h);
 				for (int p = 0; p < passes; p++)
-					wr_dot(pix, W, H, pitch, x, p ? 2.0f * b0 - cy : cy, r, gw, ly, pal);
+					wr_dot(pix, W, H, pitch, x, p ? 2.0f * b0 - cy : cy, r, gw, 1.0f, ly, pal);
+			}
+			continue;
+		}
+		if (L->style == WR_CREST || L->style == WR_CREST_UP) {
+			/* a thin bright crest whose light falls away to one side only (below it, or above
+			 * for crestUp) over `thickness` x4 of the height: `glow` the line, `alpha` the fall.
+			 * The fall is a table by whole pixels; only the line's few pixels are worked out. */
+			float S16 = (float)ly->S * 16.0f, line = L->glow * S16;
+			int fall = (int)((float)H * L->thick * 4.0f);
+			fall = fall < 2 ? 2 : fall > 255 ? 255 : fall;
+			short tab[256];
+			unsigned char tab4[256]; /* blend="add": the light each step adds (what wr_put would) */
+			int addn = 0;            /* steps that add any (the fall only shrinks) */
+			for (int i = 0; i < fall; i++) {
+				float u = 1.0f - (float)i / (float)fall;
+				tab[i] = (short)(L->alpha * S16 * u * u);
+				tab4[i] = (unsigned char)(tab[i] > 0 ? tab[i] >> 4 : 0);
+				if (tab4[i])
+					addn = i + 1;
+			}
+			int up = L->style == WR_CREST_UP;
+			for (int x = 0; x < W; x++) {
+				float b0, cy, hh, sc;
+				curve_at(&c, (float)x, &b0, &cy, &hh, &sc);
+				int cp = wr_cpos(ly, (float)x, W);
+				int yc = (int)cy;
+				float fr = cy - (float)yc;
+				/* the line: a soft 5-pixel band, brightest on the curve */
+				for (int k = -2; k <= 2; k++) {
+					int y = yc + k;
+					if (y < 0 || y >= H)
+						continue;
+					float d = (float)y + 0.5f - cy, e = 1.0f - (d < 0.0f ? -d : d) / 2.6f;
+					if (e > 0.0f)
+						wr_put(pix + y * pitch + x, ly, (int)(line * e * e) - 16, cp, x, y, pal);
+				}
+				/* the fall: away from the line, one side only */
+				int step = up ? -1 : 1, y = yc + step, i = 0;
+				(void)fr;
+				unsigned char *o = pix + y * pitch + x;
+				if (ly->add) {
+					/* light adds up: the plain loop, stopping where the fall is spent */
+					int n = up ? (y + 1 < fall ? y + 1 : fall) : (H - y < fall ? H - y : fall);
+					n = n < addn ? n : addn;
+					int sp = step * pitch;
+					if (y >= 0 && y < H)
+						for (; i < n; i++, o += sp) {
+							int v = *o + tab4[i];
+							*o = (unsigned char)(v > 255 ? 255 : v);
+						}
+					continue;
+				}
+				for (; i < fall; i++, y += step, o += step * pitch) {
+					if (y < 0 || y >= H)
+						break;
+					if (tab[i] > 0)
+						wr_put(o, ly, tab[i] - 16, cp, x, y, pal);
+				}
+			}
+			continue;
+		}
+		if (L->style == WR_SURFACE) {
+			/* a see-through sheet seen at an angle, `count` strips deep, drawn as light: each strip
+			 * of it spreads the same light over however many pixels it covers on screen, so where
+			 * the sheet turns edge-on (a fold) the light bunches up and glows by itself, and where
+			 * it faces you it is a faint veil. Its height is worked out every 4 columns and joined. */
+			int nz = L->count ? L->count : 24;
+			nz = nz < 6 ? 6 : nz > 48 ? 48 : nz;
+			float T = in->tl[l] * 2.5f, span = 1.12f * L->freq, mid = L->y * (float)H;
+			float scale = (float)H * 0.5f * L->height / 0.25f;
+			float S16 = (float)ly->S * 16.0f;
+			/* the light of one strip when the sheet faces you, and the most a pixel may get */
+			float ref = (float)H * 0.35f / (float)nz;
+			float body = L->alpha * 0.25f * S16 * ref, cap = L->glow * S16;
+			/* thickness: the narrowest a strip may be on screen, so folds glow softly (blurred),
+			 * not as hard lines; tilt: how far the whole sheet slowly rocks its slope */
+			float soft = L->thick * (float)H, rock = L->tilt * wr_sin(0.025f * T + L->phase);
+			float lite[49];
+			for (int i = 0; i < nz; i++) {
+				float z = -1.0f + 2.0f * ((float)i + 0.5f) / (float)nz, az = z < 0.0f ? -z : z;
+				float fade = az < 0.7f ? 1.0f : 1.0f - (az - 0.7f) / 0.3f; /* soft far and near edges */
+				lite[i] = body * fade * (0.85f + 0.15f * wr_sin(14.0f * z + 1.5708f)); /* faint silk lines */
+			}
+			/* what depends only on the depth: once a frame, not at every point */
+			float zb[49], zbx[49], zc[49], zd[49], zdx[49], zy[49], zs[49];
+			for (int i = 0; i <= nz; i++) {
+				float z = -1.0f + 2.0f * (float)i / (float)nz;
+				zb[i] = 1.6f * z - 0.06f * T + 1.5708f, zbx[i] = 1.0f + 0.5f * z;
+				zc[i] = z * (5.2f + 1.4f * z) - 0.09f * T + 1.5708f;
+				zd[i] = 9.0f * z + 0.075f * T, zdx[i] = 2.0f - 0.5f * z;
+				zy[i] = 0.06f * z, zs[i] = scale / (1.0f + 0.1f * z);
+			}
+			int lite_i[48], cap_i = (int)cap, H16 = H << 16, soft16 = (int)(soft * 65536.0f);
+			for (int i = 0; i < nz; i++)
+				lite_i[i] = (int)lite[i];
+			/* the heights every SEG columns, joined straight (they change slowly along) */
+			enum { SEG = 8 };
+			float p0[49], p1[49];
+			for (int x0 = 0; x0 < W; x0 += SEG) {
+				for (int side = 0; side < 2; side++) {
+					float *pp = side ? p1 : p0;
+					if (!side && x0 > 0)
+						continue; /* the left edge is the last segment's right edge */
+					float fx = (float)(x0 + SEG * side) / (float)W;
+					float X = span * (2.0f * fx - 1.0f), base = mid + (L->rise + rock) * (fx - 0.5f) * (float)H - 0.25f * scale;
+					float a = 1.3f * X + 0.08f * T + L->phase, sa = 0.12f * wr_sin(a), wd = 0.13f + 0.05f * wr_sin(a + 1.5708f);
+					float cx = 0.7f * X;
+					for (int i = 0; i <= nz; i++) {
+						float y = sa + wd * wr_sin(zb[i] + X * zbx[i]) * wr_sin(zc[i] + cx) + 0.04f * wr_sin(zd[i] + X * zdx[i]) + zy[i];
+						pp[i] = base - y * zs[i];
+					}
+				}
+				/* across the segment in whole numbers (16.16): no float compares or conversions
+				 * per strip, which stall the Vita's CPU (the float unit hands each one over) */
+				int pc[49], pd[49];
+				for (int i = 0; i <= nz; i++) {
+					pc[i] = (int)(p0[i] * 65536.0f);
+					pd[i] = (int)((p1[i] - p0[i]) * (65536.0f / SEG));
+				}
+				int x1 = x0 + SEG > W ? W : x0 + SEG;
+				for (int x = x0; x < x1; x++) {
+					int ya = pc[0];
+					pc[0] += pd[0];
+					for (int i = 0; i < nz; i++) {
+						int yb = pc[i + 1];
+						pc[i + 1] += pd[i + 1];
+						int lo = ya < yb ? ya : yb, hi = ya < yb ? yb : ya;
+						ya = yb;
+						if (hi < 0 || lo >= H16)
+							continue;
+						int len = hi - lo;
+						if (len < soft16) {
+							lo = lo + ((len - soft16) >> 1), hi = lo + soft16, len = soft16;
+						}
+						if (len < 65536) {
+							/* edge-on here: all its light in one or two pixels */
+							int v = lite_i[i] > cap_i ? cap_i : lite_i[i], y = lo >> 16, fy = lo & 0xFFFF;
+							if (y >= 0 && y < H)
+								wr_put(pix + y * pitch + x, ly, ((v * (65536 - fy)) >> 16) - 16, 0, x, y, pal);
+							if (y + 1 >= 0 && y + 1 < H)
+								wr_put(pix + (y + 1) * pitch + x, ly, ((v * fy) >> 16) - 16, 0, x, y + 1, pal);
+							continue;
+						}
+						/* the strip's light spread over its length: by the table up to 64 pixels */
+						int v = len < (64 << 16) ? (int)(((long long)lite_i[i] * wr_rcp[len >> 12]) >> 16) : (int)((float)lite_i[i] * 65536.0f / (float)len);
+						v = v > cap_i ? cap_i : v;
+						if (v < 16)
+							continue;
+						int ys = lo >> 16, ye = hi >> 16, q = v - 16;
+						/* the two end pixels get only the part the strip covers: smooth edges */
+						if (ys >= 0)
+							wr_put(pix + ys * pitch + x, ly, ((v * (((ys + 1) << 16) - lo)) >> 16) - 16, 0, x, ys, pal);
+						if (ye < H && ye > ys)
+							wr_put(pix + ye * pitch + x, ly, ((v * (hi - (ye << 16))) >> 16) - 16, 0, x, ye, pal);
+						ys = ys < 0 ? 0 : ys + 1;
+						ye = ye > H ? H : ye;
+						unsigned char *o = pix + ys * pitch + x;
+						if (ly->add) {
+							/* light adds up: the plain loop (most of the sheet's pixels) */
+							int a = v >> 4;
+							for (int y = ys; y < ye; y++, o += pitch) {
+								int w = *o + a;
+								*o = (unsigned char)(w > 255 ? 255 : w);
+							}
+						} else {
+							for (int y = ys; y < ye; y++, o += pitch)
+								wr_put(o, ly, q, 0, x, y, pal);
+						}
+					}
+				}
+				sceClibMemcpy(p0, p1, sizeof(float) * (unsigned)(nz + 1)); /* the next segment's left edge */
+			}
+			continue;
+		}
+		if (L->style == WR_SPARKLE) {
+			/* specks born on the curve that drift away from it (up or down, wandering a
+			 * little) and fade as they age, then are born again somewhere else; how long
+			 * each lives, where and how far it goes come from its number */
+			/* as the PS3's particles: most rise from the wave (a few fall), fast at first then
+			 * slowing (friction), carried a little to the right (wind), fading as they age */
+			int n = 8 * (L->count ? L->count : 10); /* count 64: 512 specks */
+			float tl = in->tl[l];
+			for (int i = 0; i < n; i++) {
+				unsigned h = (unsigned)(i + 1) * 2654435761u;
+				h ^= h >> 15, h *= 2246822519u, h ^= h >> 13;
+				float r1 = (float)(h & 1023) / 1024.0f, r2 = (float)((h >> 10) & 1023) / 1024.0f;
+				float r3 = (float)((h >> 20) & 1023) / 1024.0f, r4 = (float)((h * 3266489917u) >> 22) / 1024.0f;
+				float life = tl * (0.05f + 0.05f * r4) + r2; /* 10..20 s at speed 1 */
+				float age = wr_frac(life);
+				float born = life - age; /* which life this is: a new place each time */
+				unsigned g = h ^ ((unsigned)(int)born * 2246822519u);
+				g ^= g >> 13, g *= 3266489917u, g ^= g >> 16;
+				float gx = (float)(g & 1023) / 1024.0f, gd = (float)((g >> 10) & 1023) / 1024.0f;
+				float x = gx * (float)W, b0, cy, hh, sc;
+				curve_at(&c, x, &b0, &cy, &hh, &sc);
+				float away = (gd < 0.17f ? 1.0f : -1.0f) * (0.2f + 0.8f * r3) * 0.5f * (float)H;
+				float go = age * (2.0f - age);
+				x += (0.04f + 0.08f * r1) * (float)W * go + 3.0f * wr_sin(tl * (0.3f + 0.3f * r1) + WR_TWO_PI * r3);
+				float y = cy + away * go + 2.0f * wr_sin(tl * (0.25f + 0.2f * r2) + 7.0f * r4);
+				if (x < -4.0f || x > (float)W + 4.0f)
+					continue;
+				/* in quickly, out slowly, twinkling a little */
+				float k = age < 0.05f ? age / 0.05f : 1.0f - (age - 0.05f) / 0.95f;
+				k *= 0.75f + 0.25f * wr_sin(tl * (1.5f + 2.0f * r4) + WR_TWO_PI * r1);
+				if (k < 0.04f)
+					continue;
+				float r = hh * 0.25f * (0.6f + 0.4f * r4); /* tiny sharp points */
+				r = r < 0.35f ? 0.35f : r;
+				wr_dot(pix, W, H, pitch, x, y, r, 0.3f, k, ly, pal);
 			}
 			continue;
 		}
@@ -1192,6 +1488,8 @@ static int worker(SceSize args, void *argp) {
 			sceClibMemcpy(v->pal[k], v->pal_tmp, 1024); /* last: the picture shows whole */
 		__sync_synchronize();
 		v->pic_frame[k] = ok ? desired : -1;
+		if (ok)
+			v->done = desired; /* the newest drawn: the only one the picture may take next */
 		__sync_synchronize();
 		v->lock = 0;
 		if (!ok)
@@ -1287,6 +1585,7 @@ static int video_start(vta_video *v, const char *path, void **texs, void **own, 
 	for (int k = 0; k < VID_PICS; k++) {
 		texs[k] = v->pic[k];
 		v->pic_frame[k] = -1;
+		v->done = -1;
 		v->pix[k] = vta_tex_pixels(v->pic[k]);
 		if (!v->pix[k]) {
 			goto fail; /* pictures go back via the caller's failure path */
@@ -1453,8 +1752,10 @@ int vta_video_frame(vta_video *v, float t) {
 	if (!__sync_bool_compare_and_swap(&v->lock, 0, 1))
 		return v->shown;
 	int k = v->target, kf = v->pic_frame[k];
-	/* done, not the one already showing, and not the next one got ready early */
-	if (kf >= 0 && kf != v->pic_frame[v->shown] && (kf == f || kf != next_frame(v, f))) {
+	/* done, not the one already showing, and not the next one got ready early. Our wave: only
+	 * the newest drawn (an older one left in the spare picture showed again and again, and the
+	 * worker, finding nothing to do, stopped: the wave stood still, a new page kept the old one) */
+	if (kf >= 0 && kf != v->pic_frame[v->shown] && (kf == f || kf != next_frame(v, f)) && (!v->gen || kf == v->done)) {
 		v->before = v->shown;
 		v->shown = k;
 		v->target = 3 - k - v->before; /* shown two frames ago: the GPU is done with it */

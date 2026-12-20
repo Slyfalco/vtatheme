@@ -780,6 +780,14 @@ static void parse_wlayer(span a, vta_wlayer *l) {
 			l->style = WR_BARS;
 		else if (word_attr(a, "style", "sheet"))
 			l->style = WR_SHEET;
+		else if (word_attr(a, "style", "sparkle"))
+			l->style = WR_SPARKLE;
+		else if (word_attr(a, "style", "surface"))
+			l->style = WR_SURFACE;
+		else if (word_attr(a, "style", "crest"))
+			l->style = WR_CREST;
+		else if (word_attr(a, "style", "crestUp"))
+			l->style = WR_CREST_UP;
 	}
 	static const char *const shapes[] = {"sine", "saw", "square", "triangle", "noise", "flat", "spectrum", "spectrumMid"};
 	for (int i = 0; i < (int)(sizeof(shapes) / sizeof(shapes[0])); i++)
@@ -1093,6 +1101,18 @@ static int parse_effect(element *ef, vta_effect *x) {
 			rgb_attr(a, "bottom", y->bottom);
 			y->at = 0.6f;
 			float_attr(a, "at", &y->at, 0.01f, 0.99f);
+			for (int g = 0; g < 2; g++) {
+				float *v = y->glow[g];
+				v[0] = v[1] = v[2] = v[3] = v[4] = v[5] = 0.0f;
+				span gs;
+				if (attr(a, g ? "glow2" : "glow", &gs) && parse_floats(gs, v, 6) == 6) {
+					v[2] = v[2] < 0.0f ? 0.0f : v[2] > 2.0f ? 2.0f : v[2];
+					for (int n = 3; n < 6; n++)
+						v[n] = v[n] < -1.0f ? -1.0f : v[n] > 1.0f ? 1.0f : v[n];
+				} else {
+					v[0] = v[1] = v[2] = v[3] = v[4] = v[5] = 0.0f;
+				}
+			}
 			float m = 0.0f;
 			y->band = band_attr(a, "music", &m, 1);
 			y->amt = m;

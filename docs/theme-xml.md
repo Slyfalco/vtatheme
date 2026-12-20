@@ -528,7 +528,7 @@ different: faster, with more waves across, and fainter towards the back.
 
 | Attribute | Value | Default | Notes |
 |---|---|---|---|
-| `style` | `ribbon`, `line`, `fill`, `fillUp`, `dots`, `bars`, `sheet` | `ribbon` | `fill` fills under the curve, `fillUp` above it. |
+| `style` | `ribbon`, `line`, `fill`, `fillUp`, `dots`, `bars`, `sheet`, `sparkle`, `surface`, `crest`, `crestUp` | `ribbon` | `fill` fills under the curve, `fillUp` above it. `sparkle`: 4 × `count` specks born on the curve that drift away from it and fade as they age (`thickness` sets their size). `surface`: a see-through sheet `count` strips deep (6..48), drawn as light, so it glows where it folds; `thickness` is how soft the folds are, `tilt` how far the whole sheet slowly rocks its slope. `crest`: a thin bright line whose light falls away below it over `thickness` × 4 of the height; `crestUp` the same, falling away above. |
 | `shape` | `sine`, `saw`, `square`, `triangle`, `noise`, `flat`, `spectrum`, `spectrumMid` | `sine` | The curve. `spectrum` and `spectrumMid` follow the live music bars. |
 | `mirror` | 0..1 | 0 | 0.5 or more adds a reflected copy around the centre line. |
 | `count` | 2..64 | 24 | Dots or bars across. |
@@ -570,6 +570,7 @@ black. It takes one more of the 32 effect places; if there's no room left, there
 | `at` | 0.01..0.99 | 0.6 | Where the horizon colour is, 0 top to 1 bottom. Ignored when out of range. |
 | `area` | `"x y w h"` | `0 0 960 544` | Numbers you leave out keep the default. |
 | `music` | `"band amount"` | off | Brighter with the band. |
+| `glow`, `glow2` | `"x y radius r g b"` | none | A soft round light added to the gradient: `x y` 0..1 of the area (may sit outside it), `radius` a fraction of its width (0..2), colour -1..1 (negative darkens). Round on the screen. |
 
 ## Music on the home screen: MusicUI
 

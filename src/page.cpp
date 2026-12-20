@@ -435,6 +435,15 @@ extern "C" void vta_page_shake(void *inner_p, const float base[2], float dx, flo
 		return;
 	float z = ((const float *)&inner->m_pos)[2];
 	inner->SetPos(math::v4(base[0] + dx, base[1] - dy, z, 0.0f));
+	// the page's particle layers stay still: moved back by the same amount
+	const uint32_t ids[2] = {FXL_LAYER_ID, FXL_FRONT_ID};
+	for (int i = 0; i < 2; i++) {
+		ui::Widget *l = vta_child_id(inner, ids[i]);
+		if (l) {
+			float lz = ((const float *)&l->m_pos)[2];
+			l->SetPos(math::v4(-dx, dy, lz, 0.0f));
+		}
+	}
 }
 
 // ---- more of the UI following the music (0.12e) ----

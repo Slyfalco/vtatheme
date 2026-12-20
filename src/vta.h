@@ -117,11 +117,11 @@ typedef struct {
  * worker thread into a picture (half the area's resolution, shown 2x), played like a video. The
  * stock wave is ALWAYS off while it shows (user rule: never both), whatever theme.xml says. */
 #define WR_LAYERS 4
-enum { WR_RIBBON, WR_LINE, WR_FILL, WR_FILL_UP, WR_DOTS, WR_BARS, WR_SHEET };
+enum { WR_RIBBON, WR_LINE, WR_FILL, WR_FILL_UP, WR_DOTS, WR_BARS, WR_SHEET, WR_SPARKLE, WR_SURFACE, WR_CREST, WR_CREST_UP };
 /* the curve: two travelling waves (sine = the Vita-like default), the live music bars, or none */
 enum { WS_SINE, WS_SAW, WS_SQUARE, WS_TRIANGLE, WS_NOISE, WS_FLAT, WS_SPECTRUM, WS_SPECTRUM_MID };
 typedef struct {
-	unsigned char style;  /* ribbon | line | fill (under the curve) | fillUp (above it) | dots | bars */
+	unsigned char style;  /* ribbon | line | fill (under the curve) | fillUp (above it) | dots | bars | sheet | sparkle | surface | crest | crestUp */
 	unsigned char shape;  /* WS_* */
 	unsigned char mirror; /* 1: a reflected copy around the centre line */
 	unsigned char count;  /* dots / bars across */
@@ -184,7 +184,29 @@ typedef struct {
 	float at;          /* where the horizon colour is, 0 top .. 1 bottom */
 	int band;          /* music="band amount": brighter with it */
 	float amt;
+	/* glow / glow2="x y radius r g b": a soft round light added (x, y 0..1 of the area,
+	 * radius a fraction of its width; round on screen); radius 0 = none */
+	float glow[2][6];
 } vta_skyfx;
+
+/* The sky's colour at (fx, fy), 0..1 across / down its area (not clamped) */
+static inline void vta_sky_at(const vta_skyfx *y, float fx, float fy, float *c) {
+	for (int n = 0; n < 3; n++)
+		c[n] = fy < y->at ? y->top[n] + (y->horizon[n] - y->top[n]) * (fy / y->at)
+		                  : y->horizon[n] + (y->bottom[n] - y->horizon[n]) * ((fy - y->at) / (1.0f - y->at));
+	for (int g = 0; g < 2; g++) {
+		const float *v = y->glow[g];
+		if (v[2] <= 0.0f)
+			continue;
+		/* round on a 960 x 544 screen: across in widths, down in heights scaled to widths */
+		float dx = (fx - v[0]) / v[2], dy = (fy - v[1]) * (544.0f / 960.0f) / v[2], d2 = dx * dx + dy * dy;
+		if (d2 >= 1.0f)
+			continue;
+		float w = (1.0f - d2) * (1.0f - d2);
+		for (int n = 0; n < 3; n++)
+			c[n] += w * v[3 + n];
+	}
+}
 
 /* An Effect (m_vtaExtensions/m_effects/Effect) with one particle Emitter, or Tracks. Screen units are
  * pixels on the 960x544 screen, origin top-left, y down; angles in degrees, 0 = right,

@@ -263,6 +263,44 @@ static void note_waves(const char *b, int n) {
 	}
 }
 
+/* Reads theme `id`'s theme.xml in pieces, calling piece(b, n) for each until it returns 1. Each
+ * piece starts with the last KEEP bytes of the one before, so anything up to KEEP bytes long is
+ * whole in one of them. 0 if there's no theme.xml. */
+#define KEEP 512
+__attribute__((noinline)) static int read_theme(const char *id, int (*piece)(const char *b, int n)) {
+	char path[200];
+	sceClibSnprintf(path, sizeof(path), "%s/theme.xml", id);
+	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+	if (fd < 0)
+		return 0;
+	static char buf[4096 + KEEP];
+	int keep = 0, total = 0;
+	for (;;) {
+		int n = sceIoRead(fd, buf + keep, 4096);
+		if (n <= 0)
+			break;
+		total += n;
+		n += keep;
+		if (piece(buf, n) || total > 4 * 1024 * 1024)
+			break;
+		keep = n < KEEP ? n : KEEP;
+		sceClibMemmove(buf, buf + n - keep, keep);
+	}
+	sceIoClose(fd);
+	return 1;
+}
+
+static int scan_found, scan_ext;
+static int scan_piece(const char *b, int n) {
+	if (find(b, n, "<m_vtaExtensions") >= 0)
+		scan_ext = 1;
+	for (int k = 0; k < FEATURES; k++)
+		if (FEATURE_MARK[k] && !(scan_found & (1 << k)) && find(b, n, FEATURE_MARK[k]) >= 0)
+			scan_found |= 1 << k;
+	note_waves(b, n);
+	return 0;
+}
+
 static void scan_theme(const char *id) {
 	if (s_eq(id, cached_id))
 		return;
@@ -270,33 +308,10 @@ static void scan_theme(const char *id) {
 	cached_ok = cached_uses = cached_found = cached_unused = 0;
 	sceClibMemset(wave_def, 0, sizeof(wave_def));
 	sceClibMemset(wave_use, 0, sizeof(wave_use));
-	char path[200];
-	sceClibSnprintf(path, sizeof(path), "%s/theme.xml", id);
-	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-	if (fd < 0) {
+	scan_found = scan_ext = 0;
+	if (!read_theme(id, scan_piece))
 		return;
-	}
-#define KEEP 512 /* a marker or tag split between two pieces is read again from the kept tail */
-	static char buf[4096 + KEEP];
-	int keep = 0, found = 0, ext = 0, total = 0;
-	for (;;) {
-		int n = sceIoRead(fd, buf + keep, 4096);
-		if (n <= 0)
-			break;
-		total += n;
-		n += keep;
-		if (find(buf, n, "<m_vtaExtensions") >= 0)
-			ext = 1;
-		for (int k = 0; k < FEATURES; k++)
-			if (FEATURE_MARK[k] && !(found & (1 << k)) && find(buf, n, FEATURE_MARK[k]) >= 0)
-				found |= 1 << k;
-		note_waves(buf, n);
-		keep = n < KEEP ? n : KEEP;
-		sceClibMemmove(buf, buf + n - keep, keep);
-		if (total > 4 * 1024 * 1024)
-			break;
-	}
-	sceIoClose(fd);
+	int found = scan_found, ext = scan_ext;
 	for (int k = 0; k < 32; k++)
 		for (unsigned int u = wave_def[k] & ~wave_use[k]; u; u &= u - 1)
 			cached_unused++;
@@ -437,103 +452,62 @@ static void find_settings(void) {
 
 #define DISABLED_PATH "ur0:data/vtatheme/disabled"
 #define PREVIEWS 3 /* the theme table's columns 1..3, in this order */
-static const char *const PREVIEW_TAG[PREVIEWS] = {"m_packageImageFilePath", "m_homePreviewFilePath", "m_startPreviewFilePath"};
+static const char *const PREVIEW_TAG[PREVIEWS] = {"<m_packageImageFilePath>", "<m_homePreviewFilePath>", "<m_startPreviewFilePath>"};
 
-typedef struct {
-	char id[160];
-	int has;                      /* any of the three */
-	char name[PREVIEWS][64];      /* "" = the stock picture */
-} previews;
-static previews prev_cache[4];
-static int prev_next;
+/* the theme of the row being read (one row at a time) and its plugin pictures ("" = stock) */
+static uintptr_t query; /* the theme query's statement */
+static char row_id[160], prev_id[160];
+static char prev_name[PREVIEWS][64];
 
 static int file_there(const char *path) {
 	SceIoStat st;
 	return sceIoGetstat(path, &st) >= 0;
 }
 
-/* the text of <tag>...</tag> inside b[0..n), into out (a plain file name only) */
-static void tag_text(const char *b, int n, const char *tag, char *out, int max) {
-	char open[48];
-	sceClibSnprintf(open, sizeof(open), "<%s>", tag);
-	out[0] = 0;
-	int at = find(b, n, open);
-	if (at < 0)
-		return;
-	const char *p = b + at + s_len(open), *end = b + n;
-	while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
-		p++;
-	int i = 0;
-	for (; p + i < end && p[i] != '<' && i < max - 1; i++) {
-		char c = p[i];
-		if (c == '/' || c == '\\' || c == ':' || c < 0x20)
-			break;
-		out[i] = c;
-	}
-	while (i > 0 && (out[i - 1] == ' ' || out[i - 1] == '\t' || out[i - 1] == '\r' || out[i - 1] == '\n'))
-		i--;
-	if (p + i < end && p[i] != '<' && !(p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n'))
-		i = 0; /* not a plain file name */
-	out[i] = 0;
-}
-
-/* the plugin pictures of custom theme `id` (cached; files that aren't there are left out) */
-static const previews *previews_of(const char *id) {
-	for (int k = 0; k < 4; k++)
-		if (s_eq(prev_cache[k].id, id))
-			return &prev_cache[k];
-	previews *pv = &prev_cache[prev_next];
-	prev_next = (prev_next + 1) % 4;
-	sceClibMemset(pv, 0, sizeof(*pv));
-	sceClibStrncpy(pv->id, id, sizeof(pv->id) - 1);
-	char path[240];
-	sceClibSnprintf(path, sizeof(path), "%s/theme.xml", id);
-	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-	if (fd < 0)
-		return pv;
-	/* the block is small: read in pieces, keeping a tail so it's found across two */
-	static char buf[4096 + 1024];
-	int keep = 0, total = 0;
-	for (;;) {
-		int n = sceIoRead(fd, buf + keep, 4096);
-		if (n <= 0)
-			break;
-		total += n;
-		n += keep;
-		int at = find(buf, n, "<m_previews>");
-		int end = at >= 0 ? find(buf + at, n - at, "</m_previews>") : -1;
-		if (at >= 0 && end >= 0) {
-			for (int c = 0; c < PREVIEWS; c++)
-				tag_text(buf + at, end, PREVIEW_TAG[c], pv->name[c], sizeof(pv->name[c]));
-			break;
-		}
-		keep = n < 1024 ? n : 1024;
-		if (at >= 0 && n - at <= 1024)
-			keep = n - at; /* the block's start, to be read whole with the next piece */
-		sceClibMemmove(buf, buf + n - keep, keep);
-		if (total > 4 * 1024 * 1024)
-			break;
-	}
-	sceIoClose(fd);
+static int previews_piece(const char *b, int n) {
+	int at = find(b, n, "<m_previews>");
+	int end = at >= 0 ? find(b + at, n - at, "</m_previews>") : -1;
+	if (end < 0)
+		return 0;
+	b += at;
 	for (int c = 0; c < PREVIEWS; c++) {
-		if (!pv->name[c][0])
+		int t = find(b, end, PREVIEW_TAG[c]);
+		if (t < 0)
 			continue;
-		sceClibSnprintf(path, sizeof(path), "%s/%s", id, pv->name[c]);
-		if (file_there(path))
-			pv->has = 1;
-		else
-			pv->name[c][0] = 0;
+		const char *p = b + t + s_len(PREVIEW_TAG[c]);
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			p++;
+		int i = 0;
+		while (p[i] > ' ' && p[i] != '<' && p[i] != '/' && p[i] != '\\' && p[i] != ':' && i < 63)
+			i++;
+		/* only a plain file name, nothing after it but spaces */
+		const char *q = p + i;
+		while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')
+			q++;
+		if (*q == '<') {
+			sceClibMemcpy(prev_name[c], p, i);
+			prev_name[c][i] = 0;
+		}
 	}
-	return pv;
+	return 1;
 }
 
-/* SceSettings' theme-table queries being read, and the theme of the row being read in each */
-typedef struct {
-	uintptr_t stmt;
-	char id[160];
-} theme_query;
-static theme_query queries[4];
-static int query_next;
+/* theme `id`'s plugin picture for column `col` (1..3), or NULL for the stock one */
+static const char *preview_for(const char *id, int col) {
+	if (!s_eq(prev_id, id)) {
+		sceClibStrncpy(prev_id, id, sizeof(prev_id) - 1);
+		sceClibMemset(prev_name, 0, sizeof(prev_name));
+		read_theme(id, previews_piece);
+		char path[240];
+		for (int c = 0; c < PREVIEWS; c++) {
+			sceClibSnprintf(path, sizeof(path), "%s/%s", id, prev_name[c]);
+			if (prev_name[c][0] && !file_there(path))
+				prev_name[c][0] = 0;
+		}
+	}
+	return prev_name[col - 1][0] ? prev_name[col - 1] : NULL;
+}
+
 static SceUID prep_hook = -1, col_hook = -1;
 static tai_hook_ref_t prep_ref, col_ref;
 
@@ -542,7 +516,7 @@ typedef struct {
 	int len;
 } db_text;
 typedef struct {
-	int type;
+	int type; /* 3: text */
 	int pad;
 	int len, len_hi;
 	const char *p;
@@ -553,45 +527,32 @@ static int prep_patched(void *db, const db_text *sql, uintptr_t *out, int a3) {
 	int ret = TAI_CONTINUE(int, prep_ref, db, sql, out, a3);
 	if (ret != 0 || !out)
 		return ret;
-	uintptr_t stmt = *out;
-	/* (a handle used again for another query is no longer the theme query) */
-	for (int k = 0; k < 4; k++)
-		if (queries[k].stmt == stmt)
-			queries[k].stmt = 0;
-	if (sql && sql->p && sql->len > 0 && sql->len < 4096 && find(sql->p, sql->len, "packageImageFilePath") >= 0 &&
-	    find(sql->p, sql->len, "tbl_theme") >= 0 && find(sql->p, sql->len, "SELECT id,") == 0) {
-		theme_query *q = &queries[query_next];
-		query_next = (query_next + 1) % 4;
-		q->stmt = stmt;
-		q->id[0] = 0;
+	if (*out == query)
+		query = 0; /* the handle is used again for another query */
+	if (sql && sql->p && sql->len > 0 && sql->len < 4096 && find(sql->p, sql->len, "SELECT id, packageImageFilePath") == 0 &&
+	    find(sql->p, sql->len, "tbl_theme") >= 0) {
+		query = *out;
+		row_id[0] = 0;
 	}
 	return ret;
 }
 
 static int col_patched(uintptr_t stmt, int col, db_value *v, int a3) {
 	int ret = TAI_CONTINUE(int, col_ref, stmt, col, v, a3);
-	if (ret != 0 || !v || v->type != 3 || col < 0 || col > PREVIEWS || !stmt)
-		return ret;
-	theme_query *q = NULL;
-	for (int k = 0; k < 4; k++)
-		if (queries[k].stmt == stmt)
-			q = &queries[k];
-	if (!q)
+	if (ret != 0 || !stmt || stmt != query || !v || v->type != 3 || col < 0 || col > PREVIEWS)
 		return ret;
 	if (col == 0) {
 		int n = v->len;
-		q->id[0] = 0;
-		if (v->p && n > 16 && n < (int)sizeof(q->id) && sceClibMemcmp(v->p, "ux0:customtheme/", 16) == 0) {
-			sceClibMemcpy(q->id, v->p, n);
-			q->id[n] = 0;
+		row_id[0] = 0;
+		if (v->p && n > 16 && n < (int)sizeof(row_id) && sceClibMemcmp(v->p, "ux0:customtheme/", 16) == 0 &&
+		    !file_there(DISABLED_PATH)) {
+			sceClibMemcpy(row_id, v->p, n);
+			row_id[n] = 0;
 		}
 		return ret;
 	}
-	if (!q->id[0] || file_there(DISABLED_PATH))
-		return ret;
-	const previews *pv = previews_of(q->id);
-	const char *name = pv->name[col - 1];
-	if (pv->has && name[0]) {
+	const char *name = row_id[0] ? preview_for(row_id, col) : NULL;
+	if (name) {
 		v->p = name;
 		v->len = s_len(name);
 		v->len_hi = 0;
@@ -605,26 +566,14 @@ static const unsigned *import_stub(unsigned lib, unsigned nid) {
 	ti.size = sizeof(ti);
 	if (taiGetModuleInfo("SceSettings", &ti) < 0)
 		return NULL;
-	for (uintptr_t p = ti.imports_start; p + 0x24 <= ti.imports_end;) {
-		unsigned short size = *(const unsigned short *)p, count = *(const unsigned short *)(p + 6);
-		unsigned lib_nid;
-		const unsigned *nids, *stubs;
-		if (size == 0x34) {
-			lib_nid = *(const unsigned *)(p + 0x10);
-			nids = *(const unsigned *const *)(p + 0x1C);
-			stubs = *(const unsigned *const *)(p + 0x20);
-		} else if (size == 0x24) {
-			lib_nid = *(const unsigned *)(p + 0x0C);
-			nids = *(const unsigned *const *)(p + 0x14);
-			stubs = *(const unsigned *const *)(p + 0x18);
-		} else {
-			return NULL;
-		}
-		if (lib_nid == lib && nids && stubs)
-			for (int i = 0; i < count; i++)
+	/* (system modules' import entries are 0x34 bytes: count at +6, library at +0x10, function
+	 * NIDs at +0x1C, stubs at +0x20) */
+	for (uintptr_t p = ti.imports_start; p + 0x34 <= ti.imports_end && *(const unsigned short *)p == 0x34; p += 0x34) {
+		const unsigned *nids = *(const unsigned *const *)(p + 0x1C), *stubs = *(const unsigned *const *)(p + 0x20);
+		if (*(const unsigned *)(p + 0x10) == lib && nids && stubs)
+			for (int i = 0; i < *(const unsigned short *)(p + 6); i++)
 				if (nids[i] == nid)
 					return (const unsigned *)stubs[i];
-		p += size;
 	}
 	return NULL;
 }

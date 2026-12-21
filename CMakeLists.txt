@@ -13,11 +13,20 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O2 -fno-builtin -std=gnu17")
 
+# Development builds (-DVTA_DEV=ON): crash markers that switch the plugin off after a crash.
+# Releases (the default, and the CI build) are tested on the Vita and have none.
+option(VTA_DEV "development build with crash markers" OFF)
+if(VTA_DEV)
+  add_compile_definitions(VTA_DEV)
+endif()
+
 add_executable(${PROJECT_NAME} src/main.c src/xml.c src/appdb.c src/paf_wave.c src/picker.c src/tileart.c src/fx.c src/music.c src/video.c src/iconload.c src/page.cpp src/anim.cpp src/settings.c src/vmath.c src/paf_stubs.S)
 
 # Paf's C++ headers (ScePaf-RE, a submodule; build input only, nothing of it is shipped).
 set(PAF_RE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ScePaf-RE/include" CACHE PATH "ScePaf-RE include folder")
 target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${PAF_RE_INCLUDE})
+# (Settings app code: runs rarely, so it's built small)
+set_source_files_properties(src/settings.c PROPERTIES COMPILE_OPTIONS "-Os")
 target_compile_options(${PROJECT_NAME} PRIVATE
   "$<$<COMPILE_LANGUAGE:CXX>:-O2;-Wall;-fno-rtti;-fno-exceptions;-fno-builtin;-fshort-wchar;-fno-threadsafe-statics;-fno-sized-deallocation;-fpermissive;-Wno-unused-function;-Wno-sign-compare;-Wno-template-body;-D__declspec(x)=>")
 

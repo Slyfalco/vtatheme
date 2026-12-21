@@ -63,9 +63,14 @@ static void wave_restore(void);
 
 #define DATA_DIR      "ur0:data/vtatheme"
 #define DISABLED_PATH DATA_DIR "/disabled"
+/* Development builds (VTA_DEV) only: crash markers. A shell that dies while one is there (the
+ * first minute after boot, a risky step, the first custom wave) leaves it behind, and the next
+ * boot switches the plugin off. Releases are tested, so they have none of this. */
+#ifdef VTA_DEV
 #define BOOTING_PATH  DATA_DIR "/booting"
 #define BUSY_PATH     DATA_DIR "/busy"
 #define SHOWING_PATH  DATA_DIR "/showing"
+#endif
 #define APP_DB        "ur0:shell/db/app.db"
 
 #define LIB_SCEPAFGRAPHICS 0xA070D6A7
@@ -146,6 +151,7 @@ int ptr_ok(const void *p) {
 
 /* The busy marker brackets the first few risky steps (theme load, Paf reads/writes).
  * If the shell dies inside one, the next boot finds it and the plugin stays off. */
+#ifdef VTA_DEV
 static int busy_marks;
 static int busy_begin(void) {
 	if (busy_marks >= BUSY_MARKS)
@@ -158,6 +164,10 @@ static void busy_end(int marked) {
 	if (marked)
 		sceIoRemove(BUSY_PATH);
 }
+#else
+static inline int busy_begin(void) { return 0; }
+static inline void busy_end(int marked) { (void)marked; }
+#endif
 
 /* ----------------------------------------------------- app.db (read) */
 
@@ -817,8 +827,10 @@ static int stock_copy(int from) {
 /* --------------------------------------------------------- the hook */
 
 static SceUID switch_hook = -1;
+#ifdef VTA_DEV
 static SceUID shown_sema = -1;
 static int shown_signalled;
+#endif
 static int active_ok; /* fingerprints matched, not disabled */
 
 /* What to hand the Vita for its requested stock wave `index` on the page on screen. */
@@ -891,11 +903,13 @@ static SceUInt32 decide(SceUInt32 index, int *page_out, int *guessed_out, int *c
 	int s = slot_for(w);
 	if (s < 0)
 		return index;
+#ifdef VTA_DEV
 	if (!shown_signalled && shown_sema >= 0) {
 		shown_signalled = 1;
 		vta_touch(SHOWING_PATH); /* cleared 5 s later if drawing it is fine */
 		sceKernelSignalSema(shown_sema, 1);
 	}
+#endif
 	return s;
 }
 
@@ -1079,6 +1093,7 @@ static int late_thread(SceSize args, void *argp) {
 		/* m_hideImage pictures are hidden by a cover (page.cpp). Never hook ScePaf's sceIoOpen:
 		 * it hung (0.16g) and crashed (0.16h) the boot, Paf opens files on several threads. */
 	}
+#ifdef VTA_DEV
 	/* Boot marker: cleared at 60 s. Show marker: cleared 5 s after the first custom wave. */
 	unsigned int now = sceKernelGetProcessTimeLow() / 1000;
 	if (now < 60000)
@@ -1088,6 +1103,7 @@ static int late_thread(SceSize args, void *argp) {
 		sceKernelDelayThread(5 * 1000 * 1000);
 		sceIoRemove(SHOWING_PATH);
 	}
+#endif
 	return sceKernelExitDeleteThread(0);
 }
 
@@ -1109,6 +1125,7 @@ int module_start(SceSize args, void *argp) {
 	sceIoMkdir(DATA_DIR, 0777);
 	if (file_exists(DISABLED_PATH))
 		return SCE_KERNEL_START_SUCCESS;
+#ifdef VTA_DEV
 	if (file_exists(BOOTING_PATH) || file_exists(BUSY_PATH) || file_exists(SHOWING_PATH)) {
 		vta_touch(DISABLED_PATH);
 		sceIoRemove(BOOTING_PATH);
@@ -1121,8 +1138,12 @@ int module_start(SceSize args, void *argp) {
 		sceIoRemove(BOOTING_PATH);
 		return SCE_KERNEL_START_SUCCESS;
 	}
-	shell_nid = ti.module_nid;
 	shown_sema = sceKernelCreateSema("vtatheme_shown", 0, 0, 1, NULL);
+#else
+	if (!is_known_shell(ti.module_nid))
+		return SCE_KERNEL_START_SUCCESS;
+#endif
+	shell_nid = ti.module_nid;
 	SceUID th = sceKernelCreateThread("vtatheme_late", late_thread, 0x10000100, 0x4000, 0, 0, NULL);
 	if (th >= 0)
 		sceKernelStartThread(th, 0, NULL);

@@ -56,8 +56,10 @@ static int seg_stock = 2, seg_unused = -1, segs_made = 3;
 
 #define CUSTOM_CELL        0x100    /* SceShell-side cell numbers of custom tiles: 0x100 + k */
 #define CHOICES_PATH       "ur0:data/vtatheme/choices.txt"
+#ifdef VTA_DEV /* development builds only: a crash while building the picker switches it off */
 #define BUILDING_PATH      "ur0:data/vtatheme/picker_building" /* left behind by a crash mid-build */
 #define PICKER_OFF_PATH    "ur0:data/vtatheme/picker_off"
+#endif
 #define CONFIG_PATH        "ur0:data/vtatheme/config.txt" /* the plugin's own settings */
 
 unsigned int vta_widget_id(void *w);
@@ -894,7 +896,9 @@ static int set_factory_patched(void *lv, void *factory) {
 	proxy_vt[4] = pf_stop;
 	proxy_vt[5] = pf_dispose;
 	open_now = 1;
+#ifdef VTA_DEV
 	vta_touch(BUILDING_PATH);
+#endif
 	return TAI_CONTINUE(int, set_factory_ref, lv, &proxy);
 }
 
@@ -1022,7 +1026,9 @@ static int insert_cell_patched(void *lv, int seg, int cell, unsigned int num) {
 		return TAI_CONTINUE(int, insert_cell_ref, lv, seg, cell, num);
 	if (!split) {
 		int r0 = TAI_CONTINUE(int, insert_cell_ref, lv, seg, cell, num + tiles);
+#ifdef VTA_DEV
 		sceIoRemove(BUILDING_PATH);
+#endif
 		return r0;
 	}
 	int r = TAI_CONTINUE(int, insert_cell_ref, lv, 0, 0, first_stock);
@@ -1039,7 +1045,9 @@ static int insert_cell_patched(void *lv, int seg, int cell, unsigned int num) {
 		vta_set_segment_header(lv, seg_unused, h3);
 	if (h2)
 		vta_set_segment_header(lv, seg_stock, h2);
+#ifdef VTA_DEV
 	sceIoRemove(BUILDING_PATH); /* built without a crash */
+#endif
 	return r;
 }
 
@@ -1129,6 +1137,7 @@ void picker_start(unsigned int shell_nid) {
 		return;
 	}
 	config_load();
+#ifdef VTA_DEV
 	SceIoStat st;
 	if (sceIoGetstat(BUILDING_PATH, &st) >= 0) {
 		sceIoRemove(BUILDING_PATH);
@@ -1137,6 +1146,7 @@ void picker_start(unsigned int shell_nid) {
 	if (sceIoGetstat(PICKER_OFF_PATH, &st) >= 0) {
 		return;
 	}
+#endif
 	tai_module_info_t ti;
 	SceKernelModuleInfo mi;
 	if (vta_module_info("SceShell", &ti, &mi) < 0)

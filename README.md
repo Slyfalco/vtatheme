@@ -19,6 +19,10 @@ A theme that uses it still works without it: the Vita just shows the theme the s
 - The theme's waves and backdrops show up as choices in the home screen's own background picker.
 - In Settings, a custom theme's Information page shows whether the plugin is running and which of
   its features the theme uses.
+- Settings pictures: a theme can have its own thumbnail, home screen and lock screen pictures
+  showing the plugin's look (`<m_previews>`, with the same tags as `InfomationProperty`). Each is
+  optional: one that isn't listed, or whose file isn't in the theme, stays the stock picture, and
+  without the plugin (or with it switched off) Settings shows the stock pictures.
 
 All of it is set in the theme's `theme.xml`, in a block the Vita itself ignores.
 

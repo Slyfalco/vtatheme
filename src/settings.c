@@ -18,11 +18,26 @@
  *    ("vtatheme plugin: Yes", "vtatheme features: ...") through scePafToplevelGetText like engram's.
  *    Official themes get no rows.
  *
+ * Settings > Theme & Background also shows a custom theme's own pictures with the plugin's look
+ * when the theme has them (<m_previews> in m_vtaExtensions, the same three tags as its
+ * InfomationProperty): the thumbnail, the home screen and the lock screen. Settings reads the
+ * stock names from the shell's theme table (SELECT id, packageImageFilePath, homePreviewFilePath,
+ * startPreviewFilePath, ... FROM tbl_theme, through SceDbutil); its column reads are hooked
+ * (SceSettings' imports only) and give the plugin's names instead. The table and the stock
+ * pictures are never changed, so without the plugin (or with it switched off) Settings shows the
+ * stock pictures as before.
+ * Settings links SceDbutil a moment after it starts (sceSysmoduleLoadModuleInternal), after this
+ * plugin is loaded; until then its import stubs are unlinked (sub ip, pc, #8; mov pc, #0), and
+ * hooking an unlinked stub leaves a broken jump once it's linked (Settings then crashes on its
+ * first query). So these two are hooked only once their stubs are linked (checked in Settings'
+ * import table), from the first of the plugin's later chances.
+ *
  * The recipe is engram-vita's for Settings > System > Engram (MIT, Copyright (c) 2026
  * badmanwazzy37), itself after HENkaku's settings page and Turbo Storage's: hook SceSettings'
  * sceKernelLoadStartModule to wait for system_settings_core, then its imports.
  */
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/sysmem.h>
@@ -36,6 +51,11 @@
 #define NID_LOAD_XML_LAYOUT   0x19FE55A8
 #define LIB_SCEPAFTOPLEVEL    0x4D9A9DD0
 #define NID_GET_TEXT          0x19CEFDA7
+/* SceDbutil, as SceSettings imports it: prepare (db, {sql, len} *, statement *out) and column
+ * (statement, column, value *out); a text value is type 3 with its length at +8, its text at +16 */
+#define LIB_SCEDBUTIL         0x36F82E95
+#define NID_DB_PREPARE        0x0E387A6B
+#define NID_DB_COLUMN         0xBFA19C63
 
 /* SceSettings, from the dump: the Information page's theme manager in its data segment */
 #define OFF_MGR      0x0000249C
@@ -306,8 +326,11 @@ static SceUID load_hook = -1, xml_hook = -1, text_hook = -1, val_hook = -1;
 static tai_hook_ref_t load_ref, xml_ref, text_ref, val_ref;
 static int ui_hooked;
 
+static void hook_db(void);
+
 static int xml_patched(void *out, void *buf, int size, void *a4) {
 	static char patched[4096];
+	hook_db(); /* (the theme page's layout comes before its theme query) */
 	const char *s = (const char *)buf;
 	if (seg1 && s && size > 0 && size + ROWS_MAX * 80 < (int)sizeof(patched) &&
 	    find(s, size, "plugin=\"theme_settings_plugin\"") >= 0) {
@@ -410,8 +433,227 @@ static void find_settings(void) {
 		val_hook = taiHookFunctionOffset(&val_ref, ti.modid, 0, OFF_VALUE, 1, value_patched);
 }
 
+/* ---- the theme's pictures with the plugin's look ---- */
+
+#define DISABLED_PATH "ur0:data/vtatheme/disabled"
+#define PREVIEWS 3 /* the theme table's columns 1..3, in this order */
+static const char *const PREVIEW_TAG[PREVIEWS] = {"m_packageImageFilePath", "m_homePreviewFilePath", "m_startPreviewFilePath"};
+
+typedef struct {
+	char id[160];
+	int has;                      /* any of the three */
+	char name[PREVIEWS][64];      /* "" = the stock picture */
+} previews;
+static previews prev_cache[4];
+static int prev_next;
+
+static int file_there(const char *path) {
+	SceIoStat st;
+	return sceIoGetstat(path, &st) >= 0;
+}
+
+/* the text of <tag>...</tag> inside b[0..n), into out (a plain file name only) */
+static void tag_text(const char *b, int n, const char *tag, char *out, int max) {
+	char open[48];
+	sceClibSnprintf(open, sizeof(open), "<%s>", tag);
+	out[0] = 0;
+	int at = find(b, n, open);
+	if (at < 0)
+		return;
+	const char *p = b + at + s_len(open), *end = b + n;
+	while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+		p++;
+	int i = 0;
+	for (; p + i < end && p[i] != '<' && i < max - 1; i++) {
+		char c = p[i];
+		if (c == '/' || c == '\\' || c == ':' || c < 0x20)
+			break;
+		out[i] = c;
+	}
+	while (i > 0 && (out[i - 1] == ' ' || out[i - 1] == '\t' || out[i - 1] == '\r' || out[i - 1] == '\n'))
+		i--;
+	if (p + i < end && p[i] != '<' && !(p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n'))
+		i = 0; /* not a plain file name */
+	out[i] = 0;
+}
+
+/* the plugin pictures of custom theme `id` (cached; files that aren't there are left out) */
+static const previews *previews_of(const char *id) {
+	for (int k = 0; k < 4; k++)
+		if (s_eq(prev_cache[k].id, id))
+			return &prev_cache[k];
+	previews *pv = &prev_cache[prev_next];
+	prev_next = (prev_next + 1) % 4;
+	sceClibMemset(pv, 0, sizeof(*pv));
+	sceClibStrncpy(pv->id, id, sizeof(pv->id) - 1);
+	char path[240];
+	sceClibSnprintf(path, sizeof(path), "%s/theme.xml", id);
+	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+	if (fd < 0)
+		return pv;
+	/* the block is small: read in pieces, keeping a tail so it's found across two */
+	static char buf[4096 + 1024];
+	int keep = 0, total = 0;
+	for (;;) {
+		int n = sceIoRead(fd, buf + keep, 4096);
+		if (n <= 0)
+			break;
+		total += n;
+		n += keep;
+		int at = find(buf, n, "<m_previews>");
+		int end = at >= 0 ? find(buf + at, n - at, "</m_previews>") : -1;
+		if (at >= 0 && end >= 0) {
+			for (int c = 0; c < PREVIEWS; c++)
+				tag_text(buf + at, end, PREVIEW_TAG[c], pv->name[c], sizeof(pv->name[c]));
+			break;
+		}
+		keep = n < 1024 ? n : 1024;
+		if (at >= 0 && n - at <= 1024)
+			keep = n - at; /* the block's start, to be read whole with the next piece */
+		sceClibMemmove(buf, buf + n - keep, keep);
+		if (total > 4 * 1024 * 1024)
+			break;
+	}
+	sceIoClose(fd);
+	for (int c = 0; c < PREVIEWS; c++) {
+		if (!pv->name[c][0])
+			continue;
+		sceClibSnprintf(path, sizeof(path), "%s/%s", id, pv->name[c]);
+		if (file_there(path))
+			pv->has = 1;
+		else
+			pv->name[c][0] = 0;
+	}
+	return pv;
+}
+
+/* SceSettings' theme-table queries being read, and the theme of the row being read in each */
+typedef struct {
+	uintptr_t stmt;
+	char id[160];
+} theme_query;
+static theme_query queries[4];
+static int query_next;
+static SceUID prep_hook = -1, col_hook = -1;
+static tai_hook_ref_t prep_ref, col_ref;
+
+typedef struct {
+	const char *p;
+	int len;
+} db_text;
+typedef struct {
+	int type;
+	int pad;
+	int len, len_hi;
+	const char *p;
+	int pad2;
+} db_value;
+
+static int prep_patched(void *db, const db_text *sql, uintptr_t *out, int a3) {
+	int ret = TAI_CONTINUE(int, prep_ref, db, sql, out, a3);
+	if (ret != 0 || !out)
+		return ret;
+	uintptr_t stmt = *out;
+	/* (a handle used again for another query is no longer the theme query) */
+	for (int k = 0; k < 4; k++)
+		if (queries[k].stmt == stmt)
+			queries[k].stmt = 0;
+	if (sql && sql->p && sql->len > 0 && sql->len < 4096 && find(sql->p, sql->len, "packageImageFilePath") >= 0 &&
+	    find(sql->p, sql->len, "tbl_theme") >= 0 && find(sql->p, sql->len, "SELECT id,") == 0) {
+		theme_query *q = &queries[query_next];
+		query_next = (query_next + 1) % 4;
+		q->stmt = stmt;
+		q->id[0] = 0;
+	}
+	return ret;
+}
+
+static int col_patched(uintptr_t stmt, int col, db_value *v, int a3) {
+	int ret = TAI_CONTINUE(int, col_ref, stmt, col, v, a3);
+	if (ret != 0 || !v || v->type != 3 || col < 0 || col > PREVIEWS || !stmt)
+		return ret;
+	theme_query *q = NULL;
+	for (int k = 0; k < 4; k++)
+		if (queries[k].stmt == stmt)
+			q = &queries[k];
+	if (!q)
+		return ret;
+	if (col == 0) {
+		int n = v->len;
+		q->id[0] = 0;
+		if (v->p && n > 16 && n < (int)sizeof(q->id) && sceClibMemcmp(v->p, "ux0:customtheme/", 16) == 0) {
+			sceClibMemcpy(q->id, v->p, n);
+			q->id[n] = 0;
+		}
+		return ret;
+	}
+	if (!q->id[0] || file_there(DISABLED_PATH))
+		return ret;
+	const previews *pv = previews_of(q->id);
+	const char *name = pv->name[col - 1];
+	if (pv->has && name[0]) {
+		v->p = name;
+		v->len = s_len(name);
+		v->len_hi = 0;
+	}
+	return ret;
+}
+
+/* The stub SceSettings calls for function `nid` of library `lib` (0: not imported) */
+static const unsigned *import_stub(unsigned lib, unsigned nid) {
+	tai_module_info_t ti;
+	ti.size = sizeof(ti);
+	if (taiGetModuleInfo("SceSettings", &ti) < 0)
+		return NULL;
+	for (uintptr_t p = ti.imports_start; p + 0x24 <= ti.imports_end;) {
+		unsigned short size = *(const unsigned short *)p, count = *(const unsigned short *)(p + 6);
+		unsigned lib_nid;
+		const unsigned *nids, *stubs;
+		if (size == 0x34) {
+			lib_nid = *(const unsigned *)(p + 0x10);
+			nids = *(const unsigned *const *)(p + 0x1C);
+			stubs = *(const unsigned *const *)(p + 0x20);
+		} else if (size == 0x24) {
+			lib_nid = *(const unsigned *)(p + 0x0C);
+			nids = *(const unsigned *const *)(p + 0x14);
+			stubs = *(const unsigned *const *)(p + 0x18);
+		} else {
+			return NULL;
+		}
+		if (lib_nid == lib && nids && stubs)
+			for (int i = 0; i < count; i++)
+				if (nids[i] == nid)
+					return (const unsigned *)stubs[i];
+		p += size;
+	}
+	return NULL;
+}
+
+/* linked: no longer the loader's placeholder (sub ip, pc, #8) */
+static int linked(const unsigned *stub) {
+	return stub && stub[0] != 0xE24FC008;
+}
+
+static void hook_db(void) {
+	if (prep_hook >= 0 && col_hook >= 0)
+		return;
+	if (!linked(import_stub(LIB_SCEDBUTIL, NID_DB_PREPARE)) || !linked(import_stub(LIB_SCEDBUTIL, NID_DB_COLUMN)))
+		return;
+	prep_hook = taiHookFunctionImport(&prep_ref, "SceSettings", LIB_SCEDBUTIL, NID_DB_PREPARE, prep_patched);
+	col_hook = taiHookFunctionImport(&col_ref, "SceSettings", LIB_SCEDBUTIL, NID_DB_COLUMN, col_patched);
+	if (prep_hook < 0 || col_hook < 0) {
+		/* both or neither */
+		if (col_hook >= 0)
+			taiHookRelease(col_hook, col_ref);
+		if (prep_hook >= 0)
+			taiHookRelease(prep_hook, prep_ref);
+		col_hook = prep_hook = -1;
+	}
+}
+
 static SceUID load_patched(const char *path, SceSize args, void *argp, int flags, void *option, int *status) {
 	SceUID ret = TAI_CONTINUE(SceUID, load_ref, path, args, argp, flags, option, status);
+	hook_db();
 	if (!ui_hooked && path && find(path, s_len(path), "system_settings_core") >= 0) {
 		ui_hooked = 1;
 		find_settings();
@@ -430,6 +672,7 @@ static void release(SceUID *uid, tai_hook_ref_t ref) {
 
 void settings_start(void) {
 	load_hook = taiHookFunctionImport(&load_ref, "SceSettings", LIB_SCELIBKERNEL, NID_LOAD_START_MODULE, load_patched);
+	hook_db();
 }
 
 void settings_stop(void) {
@@ -437,5 +680,7 @@ void settings_stop(void) {
 	release(&text_hook, text_ref);
 	release(&xml_hook, xml_ref);
 	release(&load_hook, load_ref);
+	release(&col_hook, col_ref);
+	release(&prep_hook, prep_ref);
 }
 

@@ -1541,7 +1541,28 @@ static void fx_cb(void *arg) {
 		return; /* frozen, like the LiveArea */
 	MU = music_frame(dt);
 	music_smooth(dt);
-	song_now = T && T->bgm_loop[1] > 0.0f && song_timed ? music_song_s() : -1.0f;
+	{
+		/* the song's position, smooth: the measured one moves in steps of the audio buffers and
+		 * wobbles back and forth by about one (a video then flickered between two frames), so the
+		 * clock runs on frame time and leans toward it; a real jump (the loop, a seek) snaps */
+		static float smooth_song = -1.0f, last_m = -1.0f, still;
+		float m = T && T->bgm_loop[1] > 0.0f && song_timed ? music_song_s() : -1.0f;
+		still = m == last_m ? still + dt : 0.0f;
+		last_m = m;
+		if (m < 0.0f) {
+			smooth_song = -1.0f;
+		} else if (still > 0.15f) {
+			smooth_song = m; /* paused: where it stopped */
+		} else {
+			float pred = smooth_song + dt;
+			float off = m - pred;
+			if (smooth_song < 0.0f || off > 0.3f || off < -0.3f)
+				smooth_song = m;
+			else
+				smooth_song = pred + off * 0.05f;
+		}
+		song_now = smooth_song;
+	}
 	wr_gate_update(dt);
 	clock_s += dt;
 	if (clock_s > 36000.0f)

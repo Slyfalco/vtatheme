@@ -99,6 +99,7 @@ typedef struct {
 /* Track effects: a picture moved along keyframes. A key only sets what it lists; the rest carry
  * over from the key before (the first key fills in defaults). */
 #define FX_TRACKS      4  /* Tracks per effect */
+#define FX_SECTIONS    8  /* a video's song sections */
 #define FX_FRAMES      24 /* animation frames per effect */
 #define FX_TRACK_KEYS 12  /* Keys per track */
 #define FX_TRACK_COPY  8  /* copies of one track (each `offset` seconds later) */
@@ -299,6 +300,10 @@ typedef struct {
 	 * then. No music playing: its own clock, always shown. */
 	int song_clock;
 	float song_from, song_to; /* song_to < 0: to the end */
+	/* a song-timed video's <Section song="from to" clip="from to"/> children: while the music is
+	 * in a section, the video loops that piece of itself (seconds); outside them, as without */
+	int section_count;
+	float sections[FX_SECTIONS][4];
 	int max;           /* particles alive at once (<= FX_MAX_SPRITES) */
 	float rate;        /* spawned per second */
 	float life[2];     /* seconds */

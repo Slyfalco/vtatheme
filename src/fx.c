@@ -57,6 +57,7 @@ int vta_loader_poll(void *owner, int *first_failed);
 void vta_loader_forget(void *owner);
 void vta_video_close(vta_video *v);
 int vta_video_frame(vta_video *v, float t);
+int vta_video_frame_in(vta_video *v, float t, float from, float to);
 const vta_star *vta_video_stars(vta_video *v);
 int vta_video_morph(vta_video *v, const vta_wavefx *g, float secs);
 int vta_fx_bg_order(int kind, int sub);
@@ -111,7 +112,22 @@ static float song_now = -1.0f; /* the theme music's position this frame (seconds
 
 /* A song-timed effect's strength: in its from..to window (fading SONG_FADE in and out), else 0;
  * 1 when it isn't song-timed or no music plays (then it runs on its own clock). */
+/* A video's song section playing now: {song from, to, clip from, to}; 0 none. No music: the
+ * first, on its own clock. */
+static const float *song_section(const vta_effect *e) {
+	if (!e->section_count || !e->song_clock)
+		return 0;
+	if (song_now < 0.0f)
+		return e->sections[0];
+	for (int i = e->section_count - 1; i >= 0; i--)
+		if (song_now >= e->sections[i][0] && song_now < e->sections[i][1])
+			return e->sections[i];
+	return 0;
+}
+
 static float song_alpha(const vta_effect *e) {
+	if (e->section_count && song_now >= 0.0f && !song_section(e))
+		return 0.0f; /* a video with song sections: nothing between them */
 	if (!e->song_clock || song_now < 0.0f)
 		return 1.0f;
 	float k = clamp01((song_now - e->song_from) / SONG_FADE);
@@ -1267,7 +1283,12 @@ static void draw_pass(slot_state *s, void *layer, int *budget, int front) {
 				if (s->held)
 					now = s->hold_t;
 			}
-			int f = vid[s->fx[j]] ? vta_video_frame(vid[s->fx[j]], now) : frame_at(s->fx[j], now);
+			int f;
+			const float *sec = vid[s->fx[j]] ? song_section(e) : 0;
+			if (sec) /* a song section: loops its piece of the video */
+				f = vta_video_frame_in(vid[s->fx[j]], song_now >= 0.0f ? song_now - sec[0] : clock_s, sec[2], sec[3]);
+			else
+				f = vid[s->fx[j]] ? vta_video_frame(vid[s->fx[j]], now) : frame_at(s->fx[j], now);
 			if (f != s->cur_frame[j]) {
 				s->cur_frame[j] = (signed char)f;
 				s->textured &= ~(1 << j);

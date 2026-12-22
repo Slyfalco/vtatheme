@@ -10,9 +10,10 @@
  *
  * .vtv (little endian):
  *   0  "VTV1"          4  u16 width, u16 height     8  u32 frame count
- *   12 u32 fps x 1000  16 u32 flags (0)             20 u32 loop start frame
+ *   12 u32 fps x 1000  16 u32 flags                 20 u32 loop start frame
  *   24 u32 reserved x2
  *   32 u32 offsets[count + 1]   (byte offset of each frame; the last = end of file)
+ *   flags & 1 (frames share data): then u32 sizes[count], each frame's stored size
  *   frame: u32 kind (0 raw, 1 zlib), u32 stored bytes, then (unpacked) 256 x RGBA + w*h indices
  */
 #include <psp2/kernel/clib.h>
@@ -63,6 +64,7 @@ typedef struct vta_video {
 	volatile int count;    /* PNG frames: lowered by the reader when a frame file is missing */
 	float fps;
 	unsigned *offsets;     /* count + 1 */
+	unsigned *sizes;       /* flags & 1 (shared frames): each frame's size (count); else none */
 	SceUID offsets_blk;
 	/* the worker's memory: a stored frame as read + PNG rows + inflate (or our wave's drawing) */
 	SceUID buf_blk;
@@ -87,6 +89,7 @@ typedef struct vta_video {
 	char first[PATH_LEN + 80];
 
 	volatile int want;     /* the frame showing now (the worker reads it and the next ones) */
+	volatile int sec_a, sec_b; /* a song section playing: it loops frames sec_a..sec_b-1 (none: equal) */
 	volatile int stop;
 	volatile int ended;    /* the reader thread has finished */
 	SceUID thread;
@@ -1554,7 +1557,7 @@ static int read_frame(vta_video *v, int f, unsigned char *pal, unsigned char *pi
 			return -1; /* bigger than a frame file may be */
 		return png_decode(&v->dec, v->packed, (unsigned)got, v->w, v->h, pal, pix, v->w);
 	}
-	unsigned at = v->offsets[f], n = v->offsets[f + 1] - at;
+	unsigned at = v->offsets[f], n = v->sizes ? v->sizes[f] : v->offsets[f + 1] - at;
 	if (n < 8 || n > v->packed_max)
 		return -1;
 	if (sceIoLseek(v->fd, at, SCE_SEEK_SET) < 0)
@@ -1592,6 +1595,8 @@ static int read_frame(vta_video *v, int f, unsigned char *pal, unsigned char *pi
 }
 
 static int next_frame(const vta_video *v, int f) {
+	if (v->sec_b > v->sec_a && f >= v->sec_a && f < v->sec_b) /* in its section: round it */
+		return f + 1 < v->sec_b ? f + 1 : v->sec_a;
 	f++;
 	return f < v->count ? f : (v->loop_start < v->count ? v->loop_start : 0);
 }
@@ -1781,21 +1786,25 @@ vta_video *vta_video_open(const char *path, void **texs, void **own, int *w_out,
 	v->count = hd[8] | hd[9] << 8 | hd[10] << 16 | hd[11] << 24;
 	unsigned fpsk = hd[12] | hd[13] << 8 | hd[14] << 16 | (unsigned)hd[15] << 24;
 	v->loop_start = hd[20] | hd[21] << 8 | hd[22] << 16 | hd[23] << 24;
+	unsigned flags = hd[16] | hd[17] << 8 | hd[18] << 16 | (unsigned)hd[19] << 24;
 	v->fps = fpsk / 1000.0f;
 	if (!size_ok(v, path))
 		goto fail;
-	unsigned obytes = (unsigned)(v->count + 1) * 4;
-	v->offsets_blk = sceKernelAllocMemBlock("vtatheme_vidx", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, (obytes + 0xFFF) & ~0xFFFu, NULL);
+	/* flags & 1: frames may share their data (the same picture used again is stored once), so
+	 * each frame's size follows the offsets */
+	unsigned obytes = (unsigned)(v->count + 1) * 4, sbytes = flags & 1 ? (unsigned)v->count * 4 : 0;
+	v->offsets_blk = sceKernelAllocMemBlock("vtatheme_vidx", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, (obytes + sbytes + 0xFFF) & ~0xFFFu, NULL);
 	if (v->offsets_blk < 0) {
 		v->offsets_blk = 0;
 		goto fail;
 	}
 	sceKernelGetMemBlockBase(v->offsets_blk, (void **)&v->offsets);
-	if (sceIoRead(v->fd, v->offsets, obytes) != (int)obytes)
+	if (sceIoRead(v->fd, v->offsets, obytes + sbytes) != (int)(obytes + sbytes))
 		goto fail;
+	v->sizes = sbytes ? v->offsets + v->count + 1 : NULL;
 	unsigned ub = unpacked_bytes(v), biggest = 0;
 	for (int f = 0; f < v->count; f++) {
-		unsigned n = v->offsets[f + 1] - v->offsets[f];
+		unsigned n = v->sizes ? v->sizes[f] : v->offsets[f + 1] - v->offsets[f];
 		biggest = n > biggest ? n : biggest;
 	}
 	if (biggest > ub + 8 + 4096) {
@@ -1878,10 +1887,34 @@ static int frame_for(const vta_video *v, float t) {
 
 /* The picture to show at time t (index into the texs given to open). A new frame is copied in
  * only when it is ready; until then the last one stays. */
+static int show_frame(vta_video *v, int f);
 int vta_video_frame(vta_video *v, float t) {
+	v->sec_a = v->sec_b = 0;
+	return show_frame(v, frame_for(v, t));
+}
+
+/* The picture at time t into a song section that loops the clip from `from` to `to` (seconds
+ * into the video). */
+int vta_video_frame_in(vta_video *v, float t, float from, float to) {
+	int a = (int)(from * v->fps + 0.5f), b = (int)(to * v->fps + 0.5f);
+	if (a < 0)
+		a = 0;
+	if (a > v->count - 1)
+		a = v->count - 1;
+	if (b > v->count)
+		b = v->count;
+	if (b <= a)
+		b = a + 1;
+	int k = (int)(t * v->fps);
+	if (k < 0)
+		k = 0;
+	v->sec_a = a, v->sec_b = b;
+	return show_frame(v, a + k % (b - a));
+}
+
+static int show_frame(vta_video *v, int f) {
 	if (v->stop && !v->ended)
 		v->stop = 0; /* asked to stop, then shown again before it did */
-	int f = frame_for(v, t);
 	if (v->want != f) {
 		v->want = f;
 		if (v->wake > 0)

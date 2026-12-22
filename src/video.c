@@ -2694,6 +2694,60 @@ int vta_layered_at(const vta_layered *L, int l, float s, void **tex, float *x, f
 	return 1;
 }
 
+/* A .vtv's first frame, read in order (its palette, then its rows) from the file in a borrowed
+ * 64 KB block: theme load and the wave list only. */
+typedef struct {
+	SceUID fd, blk;
+	int kind, w, h;
+	unsigned left;
+	unsigned char *in; /* 8 KB of packed input, then 56 KB the caller may use */
+	png_dec d;
+} vtv_first;
+
+static void first_close(vtv_first *f) {
+	if (f->fd >= 0)
+		sceIoClose(f->fd);
+	if (f->blk >= 0)
+		sceKernelFreeMemBlock(f->blk);
+	f->fd = f->blk = -1;
+}
+
+/* 0, or -1 (nothing held). */
+static int first_open(vtv_first *f, const char *path, const char *name) {
+	sceClibMemset(f, 0, sizeof(*f));
+	f->blk = -1;
+	f->fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+	unsigned char h[36], k8[8];
+	void *mem = NULL;
+	if (f->fd < 0 || sceIoRead(f->fd, h, 36) != 36 || sceClibMemcmp(h, "VTV1", 4))
+		goto fail;
+	f->w = h[4] | h[5] << 8, f->h = h[6] | h[7] << 8;
+	unsigned off = (unsigned)h[32] | (unsigned)h[33] << 8 | (unsigned)h[34] << 16 | (unsigned)h[35] << 24; /* offsets[0] */
+	if (f->w <= 0 || f->w > VID_MAX_W || f->h <= 0 || f->h > VID_MAX_H || sceIoLseek(f->fd, off, SCE_SEEK_SET) < 0 ||
+	    sceIoRead(f->fd, k8, 8) != 8)
+		goto fail;
+	f->kind = (int)(k8[0] | k8[1] << 8 | k8[2] << 16 | (unsigned)k8[3] << 24);
+	f->blk = sceKernelAllocMemBlock(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, 64 * 1024, NULL);
+	if (f->kind > 1 || f->blk < 0 || sceKernelGetMemBlockBase(f->blk, &mem) < 0)
+		goto fail;
+	f->d.zmem = (unsigned char *)mem;
+	f->in = (unsigned char *)mem + VID_ZMEM;
+	f->left = 0xFFFFFFFFu; /* (to its end) */
+	if (f->kind == 1 && z_begin(&f->d) < 0)
+		goto fail;
+	return 0;
+fail:
+	first_close(f);
+	return -1;
+}
+
+/* The next `need` bytes of the frame into dst: 0, -1 broken. */
+static int first_read(vtv_first *f, unsigned char *dst, unsigned need) {
+	if (f->kind == 0)
+		return sceIoRead(f->fd, dst, need) == (int)need ? 0 : -1;
+	return z_read(&f->d, f->fd, &f->left, f->in, 8192, dst, need) == (int)need ? 0 : -1;
+}
+
 /* Whether a picture / video file is solid: 1 no see-through colour (an 8-bit PNG's tRNS all 255,
  * or a PNG without alpha or tRNS; a .vtv's first frame palette all opaque), 0 some see-through
  * colour, -1 can't tell (a PNG with an alpha channel, unreadable). Theme load only (reads the
@@ -2741,57 +2795,25 @@ int vta_file_solid(const char *path) {
 		}
 		goto done;
 	}
-	if (sceClibMemcmp(h, "VTV1", 4) || sceIoRead(fd, h + 8, 28) != 28)
+	if (sceClibMemcmp(h, "VTV1", 4))
 		goto done;
-	unsigned off = (unsigned)h[32] | (unsigned)h[33] << 8 | (unsigned)h[34] << 16 | (unsigned)h[35] << 24; /* offsets[0] */
-	unsigned char k8[8];
-	if (sceIoLseek(fd, off, SCE_SEEK_SET) < 0 || sceIoRead(fd, k8, 8) != 8)
-		goto done;
-	unsigned kind = k8[0] | k8[1] << 8 | k8[2] << 16 | (unsigned)k8[3] << 24;
+	sceIoClose(fd);
+	fd = -1;
+	vtv_first f;
 	unsigned char pal[1024];
-	if (kind == 0) {
-		if (sceIoRead(fd, pal, 1024) != 1024)
-			goto done;
-	} else if (kind == 1) {
-		SceUID blk = sceKernelAllocMemBlock("vta_solid", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, 64 * 1024, NULL);
-		void *mem = NULL;
-		if (blk < 0 || sceKernelGetMemBlockBase(blk, &mem) < 0) {
-			if (blk >= 0)
-				sceKernelFreeMemBlock(blk);
-			goto done;
-		}
-		png_dec d;
-		sceClibMemset(&d, 0, sizeof d);
-		d.zmem = (unsigned char *)mem;
-		unsigned char *in = (unsigned char *)mem + VID_ZMEM;
-		int ok = z_begin(&d) == 0;
-		d.zs.next_out = pal;
-		d.zs.avail_out = 1024;
-		while (ok && d.zs.avail_out) {
-			int n = sceIoRead(fd, in, 8192);
-			if (n <= 0)
-				break;
-			d.zs.next_in = in;
-			d.zs.avail_in = (unsigned)n;
-			int z = inflate(&d.zs, Z_NO_FLUSH);
-			if (z != Z_OK && z != Z_STREAM_END)
-				break;
-			if (z == Z_STREAM_END)
-				break;
-		}
-		ok = ok && !d.zs.avail_out;
-		sceKernelFreeMemBlock(blk);
-		if (!ok)
-			goto done;
-	} else {
-		goto done;
-	}
+	if (first_open(&f, path, "vta_solid") < 0)
+		return -1;
+	int got = first_read(&f, pal, 1024);
+	first_close(&f);
+	if (got < 0)
+		return -1;
 	r = 1;
 	for (int i = 0; i < 256; i++)
 		if (pal[i * 4 + 3] != 255)
 			r = 0;
 done:
-	sceIoClose(fd);
+	if (fd >= 0)
+		sceIoClose(fd);
 	return r;
 }
 
@@ -2799,34 +2821,11 @@ done:
  * and centred, the rest filled with its first pixel; palette copied last. 0 when drawn. Read on
  * SceShell's thread when the list opens (one frame: tens of ms at most), in a borrowed 64 KB block. */
 int vta_vtv_thumb(const char *path, unsigned char *pix, int pitch, unsigned char *pal, int tw, int th) {
-	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-	if (fd < 0)
+	vtv_first f;
+	if (tw <= 0 || th <= 0 || first_open(&f, path, "vta_vthumb") < 0)
 		return -1;
-	unsigned char h[36], k8[8];
-	int r = -1;
-	SceUID blk = -1;
-	if (sceIoRead(fd, h, 36) != 36 || sceClibMemcmp(h, "VTV1", 4))
-		goto done;
-	int w = h[4] | h[5] << 8, hh = h[6] | h[7] << 8;
-	unsigned off = (unsigned)h[32] | (unsigned)h[33] << 8 | (unsigned)h[34] << 16 | (unsigned)h[35] << 24;
-	if (w <= 0 || w > VID_MAX_W || hh <= 0 || hh > VID_MAX_H || tw <= 0 || th <= 0)
-		goto done;
-	if (sceIoLseek(fd, off, SCE_SEEK_SET) < 0 || sceIoRead(fd, k8, 8) != 8)
-		goto done;
-	unsigned kind = k8[0] | k8[1] << 8 | k8[2] << 16 | (unsigned)k8[3] << 24;
-	if (kind > 1)
-		goto done;
-	void *mem = NULL;
-	blk = sceKernelAllocMemBlock("vta_vthumb", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, 64 * 1024, NULL);
-	if (blk < 0 || sceKernelGetMemBlockBase(blk, &mem) < 0)
-		goto done;
-	png_dec d;
-	sceClibMemset(&d, 0, sizeof d);
-	d.zmem = (unsigned char *)mem;
-	unsigned char *in = (unsigned char *)mem + VID_ZMEM;          /* 8 KB of packed input */
-	unsigned char *row = (unsigned char *)mem + VID_ZMEM + 8192;  /* the palette, then one row */
-	if (kind == 1 && z_begin(&d) < 0)
-		goto done;
+	int r = -1, w = f.w, hh = f.h;
+	unsigned char *row = f.in + 8192; /* one row */
 	/* the fit: whole and centred */
 	int rw, rh;
 	if (tw * hh <= th * w) {
@@ -2847,25 +2846,8 @@ int vta_vtv_thumb(const char *path, unsigned char *pix, int pitch, unsigned char
 	for (int sy = -1; sy < hh && ty < rh; sy++) {
 		unsigned need = sy < 0 ? 1024u : (unsigned)w;
 		unsigned char *dst = sy < 0 ? palette : row;
-		if (kind == 0) {
-			if (sceIoRead(fd, dst, need) != (int)need)
-				goto done;
-		} else {
-			d.zs.next_out = dst;
-			d.zs.avail_out = need;
-			while (d.zs.avail_out) {
-				if (!d.zs.avail_in) {
-					int n = sceIoRead(fd, in, 8192);
-					if (n <= 0)
-						goto done;
-					d.zs.next_in = in;
-					d.zs.avail_in = (unsigned)n;
-				}
-				int z = inflate(&d.zs, Z_NO_FLUSH);
-				if (z != Z_OK && !(z == Z_STREAM_END && !d.zs.avail_out))
-					goto done;
-			}
-		}
+		if (first_read(&f, dst, need) < 0)
+			goto done;
 		if (sy < 0)
 			continue;
 		if (fill < 0)
@@ -2893,9 +2875,7 @@ int vta_vtv_thumb(const char *path, unsigned char *pix, int pitch, unsigned char
 	sceClibMemcpy(pal, palette, 1024);
 	r = 0;
 done:
-	if (blk >= 0)
-		sceKernelFreeMemBlock(blk);
-	sceIoClose(fd);
+	first_close(&f);
 	return r;
 }
 

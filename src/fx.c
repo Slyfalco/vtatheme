@@ -65,6 +65,21 @@ float vta_video_section_start(const vta_video *v, int sec);
 int vta_video_section_at(const vta_video *v, float song);
 const vta_star *vta_video_stars(vta_video *v);
 int vta_video_morph(vta_video *v, const vta_wavefx *g, float secs);
+typedef struct vta_layered vta_layered;
+vta_layered *vta_layered_open(const char *path, void **own);
+void vta_layered_close(vta_layered *L);
+int vta_layered_shown(const vta_layered *L);
+void *vta_layered_first(const vta_layered *L);
+void vta_layered_size(const vta_layered *L, int *w, int *h);
+int vta_layered_layers(const vta_layered *L);
+int vta_layered_sections(const vta_layered *L);
+float vta_layered_own_len(const vta_layered *L);
+int vta_layered_section_empty(const vta_layered *L, int sec);
+int vta_layered_section_at(const vta_layered *L, float song);
+float vta_layered_section_start(const vta_layered *L, int sec);
+float vta_layered_step(const vta_layered *L, int sec, float t);
+int vta_layered_at(const vta_layered *L, int l, float s, void **tex, float *x, float *y, float *w, float *h);
+static vta_layered *lay[MAX_EFFECTS]; /* layered videos (.vtl): every picture held, layers as sprites */
 int vta_fx_bg_order(int kind, int sub);
 void vta_fx_bg_follow(void);
 int vta_fx_bg_raise(int kind, int sub);
@@ -110,6 +125,7 @@ typedef struct slot_state {
 	struct slot_state *over;               /* held: the new page's slot fading in over it */
 	int hold_full;                         /* wave layer, no dip: stays at full until the new page is in */
 	float hold_t;                          /* at this clock time (one renderer at a time: no lag) */
+	void *ltex[FX_PER_ENTRY][FX_MAX_SPRITES]; /* layered videos: the picture each sprite was given */
 } slot_state;
 
 static const vta_theme *T;
@@ -232,9 +248,31 @@ static float video_time(const slot_state *s, int j, vta_video *v) {
 	return now - len * (float)(int)(now / len);
 }
 
+/* The same for a layered video (its own length, else the song's). */
+static float layered_time(const slot_state *s, int j, const vta_layered *L) {
+	float len = vta_layered_own_len(L);
+	if (len <= 0.0f)
+		return song_now;
+	const vta_effect *e = &T->effects[s->fx[j]];
+	float now = e->kind == 1 ? s->tt[j] : clock_s;
+	if (now < 0.0f)
+		now = 0.0f;
+	return now - len * (float)(int)(now / len);
+}
+
 /* A video with its own sections, while its time is between them or in an empty one: nothing
  * shows, and no frame is read. */
 static int video_gap(const slot_state *s, int j) {
+	const vta_layered *L = lay[s->fx[j]];
+	if (L) {
+		if (!vta_layered_sections(L))
+			return 0;
+		float t = layered_time(s, j, L);
+		if (t < 0.0f)
+			return 0;
+		int k = vta_layered_section_at(L, t);
+		return k < 0 || vta_layered_section_empty(L, k);
+	}
 	vta_video *v = vid[s->fx[j]];
 	if (!v || !vta_video_sections(v))
 		return 0;
@@ -306,6 +344,12 @@ static int is_video(const char *name) {
 	return n > 4 && e[0] == '.' && (e[1] | 32) == 'v' && (e[2] | 32) == 't' && (e[3] | 32) == 'v';
 }
 
+static int is_layered(const char *name) {
+	int n = sceClibStrnlen(name, 64);
+	const char *e = name + n - 4;
+	return n > 4 && e[0] == '.' && (e[1] | 32) == 'v' && (e[2] | 32) == 't' && (e[3] | 32) == 'l';
+}
+
 static int is_big_format(const char *name) {
 	int n = sceClibStrnlen(name, 64);
 	if (n < 4)
@@ -322,6 +366,21 @@ static int is_big_format(const char *name) {
 static int drop_picture(int i, int force) {
 	if (tex_state[i] != 1)
 		return 1;
+	if (lay[i]) { /* a layered video: all its pictures in one block, never shared */
+		int shown = vta_layered_shown(lay[i]);
+		if (shown && !force)
+			return 0; /* a sprite still shows one of its pictures */
+		tex_loading[i] = 0;
+		vta_layered_close(lay[i]); /* the loader stops before the pictures go */
+		lay[i] = NULL;
+		if (!shown && tex_own[i])
+			vta_own_free(tex_own[i]);
+		tex[i] = NULL;
+		tex_own[i] = NULL;
+		tex_frames[i] = 0;
+		tex_state[i] = 0;
+		return 1;
+	}
 	if (tex_frames[i] > 0) { /* an animation: never shared, all frames in one block */
 		int shown = 0;
 		for (int f = 0; f < tex_frames[i]; f++)
@@ -611,6 +670,7 @@ static void *effect_tex(int i) {
 		/* another effect with the same picture file already loaded: share it (one more reference) */
 		for (int j = 0; j < T->effect_count; j++)
 			if (j != i && tex_state[j] == 1 && !T->effects[i].sky.on && !T->effects[j].sky.on && T->effects[i].frames <= 1 && T->effects[j].frames <= 1 && !vid[i] && !vid[j] &&
+			    !lay[i] && !lay[j] && !is_layered(T->effects[i].image) &&
 			    !T->effects[i].stream && !T->effects[j].stream &&
 			    sceClibStrcmp(T->effects[j].image, T->effects[i].image) == 0) {
 				vta_tex_add_ref(tex[j]);
@@ -622,7 +682,8 @@ static void *effect_tex(int i) {
 		char path[PATH_LEN + 80];
 		sceClibSnprintf(path, sizeof(path), "%s/%s", vta_theme_dir(), T->effects[i].image);
 		/* a PNG's size first, read in the background (no file opened on SceShell's thread) */
-		if (!hdr_done[i] && !T->effects[i].wr.on && !is_video(T->effects[i].image) && !is_big_format(T->effects[i].image)) {
+		if (!hdr_done[i] && !T->effects[i].wr.on && !is_video(T->effects[i].image) && !is_layered(T->effects[i].image) &&
+		    !is_big_format(T->effects[i].image)) {
 			int hw = 0, hh = 0;
 			if (!hdr_job[i]) {
 				int k = vta_loader_header(&tex_state[i], path);
@@ -653,6 +714,14 @@ static void *effect_tex(int i) {
 		int w = 0, h = 0;
 		tex_own[i] = NULL;
 		tex_frames[i] = 0;
+		if (is_layered(T->effects[i].image)) {
+			/* a layered video: its set-up read here, its pictures filled by the loader */
+			lay[i] = vta_layered_open(path, &tex_own[i]);
+			tex[i] = lay[i] ? vta_layered_first(lay[i]) : NULL;
+			tex_loading[i] = lay[i] != NULL;
+			settle(i);
+			return tex[i];
+		}
 		if (T->effects[i].stream && hdr_w[i] <= 0) {
 			tex_state[i] = -1;
 			return NULL;
@@ -1202,6 +1271,73 @@ static int draw_tracks(slot_state *s, int j, const vta_effect *e, void *t, void 
 	return 1;
 }
 
+/* A layered video (j): each layer showing at `step` (< 0: none, a gap in its timing) is a sprite
+ * with its picture, placed by the effect's first track: its box is the 960 x 544 the video was
+ * made for, scaled to the key's size round the key's place. A sprite gets another picture only
+ * when its layer's changes. */
+static void draw_layered(slot_state *s, int j, const vta_effect *e, const vta_layered *L, float step, void *layer, int base,
+                         int *budget) {
+	static const float white[3] = {1, 1, 1};
+	if (!(s->textured & (1 << j)))
+		sceClibMemset(s->ltex[j], 0, sizeof(s->ltex[j])); /* the sprites' pictures aren't known */
+	vta_key v;
+	int on = step >= 0.0f && e->track_count && track_at(&e->tracks[0], s->tt[j], e->prewarm, &v);
+	float a = on ? v.alpha * jfade(s, j) * pulse_alpha(e) : 0.0f;
+	int used = 0;
+	if (on && a > 0.003f && v.w > 0.0f && v.h > 0.0f) {
+		int lw, lh;
+		vta_layered_size(L, &lw, &lh);
+		float ps = pulse_size(e), sx = v.w / (float)lw * ps, sy = v.h / (float)lh * ps;
+		int n = vta_layered_layers(L);
+		vta_fx_z(e->tracks[0].z);
+		for (int l = 0; l < n && used < e->max; l++) {
+			void *pt;
+			float x, y, w, h;
+			if (!vta_layered_at(L, l, step, &pt, &x, &y, &w, &h))
+				continue;
+			void *sp = vta_fx_sprite(layer, base + used, NULL);
+			if (!sp && *budget > 0) {
+				(*budget)--;
+				sp = vta_fx_sprite(layer, base + used, pt);
+				if (sp)
+					s->ltex[j][used] = pt;
+			}
+			if (!sp)
+				break; /* sprites are made in order: the rest come in later frames */
+			if (s->ltex[j][used] != pt) {
+				vta_fx_sprite_tex(sp, pt);
+				s->ltex[j][used] = pt;
+			}
+			vta_fx_sprite_set_wh(sp, v.x + (x - lw * 0.5f) * sx, v.y + (y - lh * 0.5f) * sy, w * sx, h * sy, 0.0f, v.color, a);
+			s->p[j][used].shown = 1;
+			used++;
+		}
+		vta_fx_z(0.0f);
+	}
+	for (int k = used; k < e->max; k++) {
+		particle *q = &s->p[j][k];
+		if (!q->shown)
+			continue;
+		void *sp = vta_fx_sprite(layer, base + k, NULL);
+		if (sp)
+			vta_fx_sprite_set(sp, 0, 0, 1, 0, white, 0.0f);
+		q->shown = 0;
+	}
+	s->textured |= 1 << j;
+}
+
+/* Its step now: in its song section (its steps round and round), or on its own clock; -1 in a gap
+ * of its timing (nothing shows). */
+static float layered_step_now(const slot_state *s, int j, const vta_effect *e, const vta_layered *L) {
+	if (video_gap(s, j))
+		return -1.0f;
+	float vt = layered_time(s, j, L);
+	int sec = vta_layered_section_at(L, vt);
+	if (sec >= 0)
+		return vta_layered_step(L, sec, vt >= 0.0f ? vt - vta_layered_section_start(L, sec) : clock_s);
+	return vta_layered_step(L, -1, e->kind == 1 ? s->tt[j] : clock_s);
+}
+
 /* A WaveRender's sharp specks (e->stars sprites from base, right after its own): where its worker
  * drew them into the picture shown now, as points at the screen's resolution, with its sprite. */
 static void draw_stars(slot_state *s, int j, const vta_effect *e, void *layer, int base, int *budget) {
@@ -1285,6 +1421,12 @@ static void draw_pass(slot_state *s, void *layer, int *budget, int front) {
 			continue;
 		}
 		void *t = effect_tex(s->fx[j]);
+		if (t && lay[s->fx[j]] && e->kind == 1) {
+			const vta_layered *L = lay[s->fx[j]];
+			draw_layered(s, j, e, L, layered_step_now(s, j, e, L), layer, base, budget);
+			base += e->max + e->stars;
+			continue;
+		}
 		if (t && tex_frames[s->fx[j]] > 1) {
 			/* animated: the frame for now (video: the picture holding it); its sprites get the new
 			 * picture when it changes */
@@ -1851,7 +1993,8 @@ void fx_theme_changed(const vta_theme *t) {
 	for (int i = 0; T && i < T->effect_count; i++) { /* (a video may carry its own song sections) */
 		const char *im = T->effects[i].image;
 		int n = (int)sceClibStrnlen(im, sizeof T->effects[i].image);
-		int vtv = n > 4 && im[n - 4] == '.' && (im[n - 3] | 0x20) == 'v' && (im[n - 2] | 0x20) == 't' && (im[n - 1] | 0x20) == 'v';
+		int vtv = n > 4 && im[n - 4] == '.' && (im[n - 3] | 0x20) == 'v' && (im[n - 2] | 0x20) == 't' &&
+		          ((im[n - 1] | 0x20) == 'v' || (im[n - 1] | 0x20) == 'l');
 		song_timed |= T->effects[i].song_clock || vtv;
 	}
 	if (T)

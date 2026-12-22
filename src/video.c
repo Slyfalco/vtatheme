@@ -2106,8 +2106,10 @@ typedef struct {
 	                     * 2: drawn from layers (a backdrop set, set_thumb) */
 	const vta_thumb_layer *layers;
 	int nl;
+	struct vta_layered *lay; /* thumb 3: all of a layered video's pictures (lay_decode) */
 } load_job;
 static int set_thumb(load_job *j);
+static int lay_decode(load_job *j);
 
 static load_job jobs[LOAD_JOBS];
 static SceUID load_thread = -1, load_sema = -1;
@@ -2160,8 +2162,8 @@ static int loader(SceSize args, void *argp) {
 				load_busy_owner = NULL;
 				continue;
 			}
-			if (j->thumb == 2) {
-				ok = set_thumb(j);
+			if (j->thumb == 2 || j->thumb == 3) {
+				ok = j->thumb == 2 ? set_thumb(j) : lay_decode(j);
 				__sync_synchronize();
 				j->state = ok == 0 ? 3 : 4;
 				load_busy_owner = NULL;
@@ -2193,6 +2195,7 @@ static int loader(SceSize args, void *argp) {
 
 static const vta_thumb_layer *q_layers; /* for the next queued job (set_thumb); SceShell's thread only */
 static int q_nl;
+static struct vta_layered *q_lay;
 /* Queues a decode of the PNG at path into pix (rows pitch apart) + pal. 0 queued, -1 not. */
 static int loader_queue(void *owner, int tag, const char *path, unsigned char *pix, int pitch, unsigned char *pal, int w, int h, int thumb) {
 	if (load_sema < 0) {
@@ -2222,6 +2225,7 @@ static int loader_queue(void *owner, int tag, const char *path, unsigned char *p
 			j->thumb = thumb;
 			j->layers = q_layers;
 			j->nl = q_nl;
+			j->lay = q_lay;
 			__sync_synchronize();
 			j->state = 1;
 			sceKernelSignalSema(load_sema, 1);
@@ -2325,6 +2329,381 @@ int vta_loader_poll(void *owner, int *first_failed) {
 		}
 	}
 	return n;
+}
+
+/* ---- layered videos (.vtl) -------------------------------------------------------------------
+ * A clip the app took apart into pictures (a background for each scene, the parts that move, what
+ * stays put on the screen) and where each one is at every step. Read once when its page's effects
+ * load: the set-up (picture table, the layers' keys) on SceShell's thread in one read, the pictures
+ * by the background loader straight into their 8-bit pictures (palette last, so each appears
+ * whole). Nothing is read while it plays: each step its layers are sprites (fx.c).
+ *
+ * .vtl (little endian):
+ *   0  "VTL1"          4  u16 width, u16 height (960 x 544)    8  u32 steps
+ *   12 u32 steps a second x 1000   16 u32 flags (2, 4: song sections, as .vtv, in steps)
+ *   20 u32 loop start step         24 u16 pictures, u16 layers  28 u32 keys
+ *   32 flags & 2: the song timing block, as a .vtv's
+ *   then in one piece: pictures x {u16 w (a multiple of 16), u16 h, u32 offset from the picture
+ *   data, u32 stored bytes}; layers x {u16 keys, u16 0}; keys x {u32 step, u16 picture,
+ *   i16 centre x, i16 centre y, u16 w, u16 h, u16 flags (1: hidden)}, each layer's in turn
+ *   then the picture data: each zlib of 256 x RGBA + w*h indices */
+#define LAY_SLOTS      4
+#define LAY_MAX_PICS   256
+#define LAY_MAX_LAYERS 2048
+#define LAY_MAX_KEYS   65536
+
+int vta_pictures_sized(int count, const unsigned char *table, int stride, void **handle, void **texs, void **pals);
+void vta_own_free(void *handle);
+int vta_tex_release(void *tex);
+
+typedef struct vta_layered {
+	int used;
+	int w, h, count, loop_start, npic, nlay, nkeys;
+	float fps;
+	int nsec;
+	float own_len;
+	float sec_song[VID_SECTIONS][2];
+	int sec_frame[VID_SECTIONS][2];
+	SceUID meta_blk;
+	unsigned meta_bytes;
+	const unsigned char *ptab, *keys; /* as read */
+	unsigned *lfirst;                 /* each layer's first key */
+	unsigned short *lnum;             /* ...and how many */
+	void **tex;
+	unsigned char **pix, **pal;
+	unsigned data_at, packed_max;
+	void *own;
+	volatile int cancel;              /* closing: the loader stops between pictures */
+	char path[PATH_LEN + 80];
+} vta_layered;
+static vta_layered lays[LAY_SLOTS];
+
+static unsigned le16(const unsigned char *b) {
+	return b[0] | b[1] << 8;
+}
+static unsigned le32(const unsigned char *b) {
+	return b[0] | b[1] << 8 | b[2] << 16 | (unsigned)b[3] << 24;
+}
+
+void vta_layered_close(vta_layered *L);
+
+/* Opens a .vtl: its set-up read, its pictures made (empty: they show once the loader has filled
+ * them) in one block of the plugin's own memory (*own), the loader asked to fill them. NULL on
+ * failure (short of memory: vta_own_take_short says so). */
+vta_layered *vta_layered_open(const char *path, void **own) {
+	*own = NULL;
+	vta_layered *L = NULL;
+	for (int i = 0; i < LAY_SLOTS && !L; i++)
+		if (!lays[i].used)
+			L = &lays[i];
+	if (!L)
+		return NULL;
+	sceClibMemset(L, 0, sizeof(*L));
+	L->used = 1;
+	L->meta_blk = -1;
+	sceClibSnprintf(L->path, sizeof(L->path), "%s", path);
+	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+	unsigned char hd[32];
+	if (fd < 0 || sceIoRead(fd, hd, 32) != 32 || sceClibMemcmp(hd, "VTL1", 4) != 0)
+		goto fail;
+	L->w = (int)le16(hd + 4);
+	L->h = (int)le16(hd + 6);
+	L->count = (int)le32(hd + 8);
+	L->fps = le32(hd + 12) / 1000.0f;
+	unsigned flags = le32(hd + 16);
+	L->loop_start = (int)le32(hd + 20);
+	L->npic = (int)le16(hd + 24);
+	L->nlay = (int)le16(hd + 26);
+	L->nkeys = (int)le32(hd + 28);
+	if (L->count < 1 || L->count > VID_MAX_FRAMES || L->fps < 1.0f || L->fps > 60.0f || L->npic < 1 ||
+	    L->npic > LAY_MAX_PICS || L->nlay < 1 || L->nlay > LAY_MAX_LAYERS || L->nkeys < 1 || L->nkeys > LAY_MAX_KEYS)
+		goto fail;
+	if (L->loop_start < 0 || L->loop_start >= L->count)
+		L->loop_start = 0;
+	unsigned at = 32;
+	if (flags & 2) {
+		unsigned n = 0;
+		float bgm[3];
+		if (sceIoRead(fd, bgm, 12) != 12 || sceIoRead(fd, &n, 4) != 4 || n > VID_SECTIONS)
+			goto fail;
+		L->own_len = flags & 4 && bgm[0] > 0.05f && bgm[0] <= 3600.0f ? bgm[0] : 0.0f;
+		for (unsigned k = 0; k < n; k++) {
+			unsigned char r[16];
+			if (sceIoRead(fd, r, 16) != 16)
+				goto fail;
+			float *song = L->sec_song[L->nsec];
+			sceClibMemcpy(song, r, 8);
+			int a = (int)le32(r + 8), b = (int)le32(r + 12);
+			if (song[0] >= 0.0f && song[1] > song[0] && song[1] <= 3600.0f && ((a >= 0 && b > a && b <= L->count) || (a == 0 && b == 0))) {
+				L->sec_frame[L->nsec][0] = a, L->sec_frame[L->nsec][1] = b;
+				L->nsec++;
+			}
+		}
+		at += 16 + n * 16;
+	}
+	/* the set-up, and room for each layer's first key and each picture's pointers after it */
+	unsigned meta = (unsigned)L->npic * 12 + (unsigned)L->nlay * 4 + (unsigned)L->nkeys * 16;
+	unsigned extra = (unsigned)L->nlay * 6 + 4 + (unsigned)L->npic * 12;
+	L->meta_bytes = (meta + extra + 16 + 0xFFF) & ~0xFFFu;
+	if (vta_own_reserve(L->meta_bytes) < 0) {
+		L->meta_bytes = 0;
+		goto fail;
+	}
+	L->meta_blk = sceKernelAllocMemBlock("vtatheme_vtl", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, L->meta_bytes, NULL);
+	if (L->meta_blk < 0) {
+		vta_own_unreserve(L->meta_bytes);
+		vta_own_note_short();
+		L->meta_bytes = 0;
+		goto fail;
+	}
+	unsigned char *m;
+	sceKernelGetMemBlockBase(L->meta_blk, (void **)&m);
+	if (sceIoRead(fd, m, meta) != (int)meta)
+		goto fail;
+	L->data_at = at + meta;
+	L->ptab = m;
+	const unsigned char *counts = m + (unsigned)L->npic * 12;
+	L->keys = counts + (unsigned)L->nlay * 4;
+	unsigned char *x = m + ((meta + 15) & ~15u);
+	L->tex = (void **)x;
+	L->pix = (unsigned char **)(x + (unsigned)L->npic * 4);
+	L->pal = (unsigned char **)(x + (unsigned)L->npic * 8);
+	L->lfirst = (unsigned *)(x + (unsigned)L->npic * 12);
+	L->lnum = (unsigned short *)(L->lfirst + L->nlay);
+	unsigned first = 0;
+	for (int l = 0; l < L->nlay; l++) {
+		L->lfirst[l] = first;
+		L->lnum[l] = (unsigned short)le16(counts + l * 4);
+		first += L->lnum[l];
+	}
+	if (first != (unsigned)L->nkeys)
+		goto fail;
+	for (int k = 0; k < L->npic; k++) {
+		const unsigned char *e = L->ptab + k * 12;
+		unsigned w = le16(e), h = le16(e + 2), n = le32(e + 8);
+		if (w < 16 || (w & 15) || w > 1024 || h < 1 || h > 1024 || n < 8 || n > 1024 + w * h + 4096)
+			goto fail;
+		L->packed_max = n > L->packed_max ? n : L->packed_max;
+	}
+	sceIoClose(fd);
+	fd = -1;
+	if (vta_pictures_sized(L->npic, L->ptab, 12, own, L->tex, (void **)L->pal) != 0)
+		goto fail;
+	L->own = *own;
+	for (int k = 0; k < L->npic; k++) {
+		L->pix[k] = vta_tex_pixels(L->tex[k]);
+		if (!L->pix[k])
+			goto fail;
+	}
+	q_lay = L;
+	int job = loader_queue(L->own, 0, path, NULL, 0, NULL, L->w, L->h, 3);
+	q_lay = NULL;
+	if (job < 0)
+		goto fail;
+	return L;
+fail:
+	if (fd >= 0)
+		sceIoClose(fd);
+	vta_layered_close(L);
+	if (*own)
+		vta_own_free(*own);
+	*own = NULL;
+	return NULL;
+}
+
+/* The loader's part: every picture unpacked into its own (palette last). Stops when the video is
+ * being closed. 0 when all are in. */
+static int lay_decode(load_job *j) {
+	vta_layered *L = j->lay;
+	if (!L || !L->used)
+		return -1;
+	SceUID fd = sceIoOpen(L->path, SCE_O_RDONLY, 0);
+	if (fd < 0)
+		return -1;
+	unsigned bytes = (L->packed_max + VID_CHUNK + 0xFFF) & ~0xFFFu;
+	SceUID blk = sceKernelAllocMemBlock("vtatheme_vtlz", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes, NULL);
+	if (blk < 0) {
+		sceIoClose(fd);
+		return -1;
+	}
+	unsigned char *packed, *chunk;
+	sceKernelGetMemBlockBase(blk, (void **)&packed);
+	chunk = packed + ((L->packed_max + 15) & ~15u);
+	int bad = 0;
+	for (int k = 0; k < L->npic && !L->cancel; k++) {
+		const unsigned char *e = L->ptab + k * 12;
+		unsigned px = le16(e) * le16(e + 2), n = le32(e + 8);
+		if (sceIoLseek(fd, L->data_at + le32(e + 4), SCE_SEEK_SET) < 0) {
+			bad = 1;
+			continue;
+		}
+		int got = 0, r;
+		while (got < (int)n && (r = sceIoRead(fd, packed + got, n - got)) > 0)
+			got += r;
+		if (got != (int)n || z_begin(&load_dec) < 0) {
+			bad = 1;
+			continue;
+		}
+		load_dec.zs.next_in = packed;
+		load_dec.zs.avail_in = n;
+		load_dec.zs.next_out = load_pal;
+		load_dec.zs.avail_out = 1024;
+		int z = inflate(&load_dec.zs, Z_NO_FLUSH);
+		if ((z != Z_OK && z != Z_STREAM_END) || load_dec.zs.avail_out != 0) {
+			bad = 1;
+			continue;
+		}
+		unsigned out = 0;
+		int ok = 0;
+		while (!L->cancel) {
+			unsigned c = px - out < VID_CHUNK ? px - out : VID_CHUNK;
+			load_dec.zs.next_out = chunk;
+			load_dec.zs.avail_out = c;
+			z = inflate(&load_dec.zs, Z_NO_FLUSH);
+			unsigned g = c - load_dec.zs.avail_out;
+			sceClibMemcpy(L->pix[k] + out, chunk, g);
+			out += g;
+			if (z == Z_STREAM_END || out >= px) {
+				ok = out == px;
+				break;
+			}
+			if (z != Z_OK || g == 0)
+				break;
+		}
+		if (ok && !L->cancel)
+			sceClibMemcpy(L->pal[k], load_pal, 1024); /* last: the picture shows whole */
+		else
+			bad = 1;
+	}
+	sceKernelFreeMemBlock(blk);
+	sceIoClose(fd);
+	return bad || L->cancel ? -1 : 0;
+}
+
+/* Before its pictures' memory goes: the loader stopped, the pictures dropped, the set-up freed.
+ * The pictures' memory (own) is the caller's to free, once no sprite shows them. */
+void vta_layered_close(vta_layered *L) {
+	if (!L || !L->used)
+		return;
+	L->cancel = 1;
+	__sync_synchronize();
+	if (L->own)
+		vta_loader_forget(L->own);
+	for (int k = 0; L->tex && k < L->npic; k++)
+		if (L->tex[k])
+			vta_tex_release(L->tex[k]), L->tex[k] = NULL;
+	if (L->meta_blk >= 0) {
+		sceKernelFreeMemBlock(L->meta_blk);
+		vta_own_unreserve(L->meta_bytes);
+	}
+	sceClibMemset(L, 0, sizeof(*L));
+}
+
+/* Whether a sprite still shows one of its pictures (then its memory can't go yet). */
+int vta_layered_shown(const vta_layered *L) {
+	for (int k = 0; L && L->tex && k < L->npic; k++)
+		if (L->tex[k] && vta_tex_refs(L->tex[k]) != 1)
+			return 1;
+	return 0;
+}
+
+void vta_layered_size(const vta_layered *L, int *w, int *h) {
+	*w = L && L->w > 0 ? L->w : 960;
+	*h = L && L->h > 0 ? L->h : 544;
+}
+
+void *vta_layered_first(const vta_layered *L) {
+	return L && L->tex ? L->tex[0] : NULL;
+}
+int vta_layered_layers(const vta_layered *L) {
+	return L ? L->nlay : 0;
+}
+
+/* Song sections, as a .vtv's (vta_video_section_*), on its steps. */
+int vta_layered_sections(const vta_layered *L) {
+	return L->nsec;
+}
+float vta_layered_own_len(const vta_layered *L) {
+	return L->own_len;
+}
+int vta_layered_section_empty(const vta_layered *L, int sec) {
+	return L->sec_frame[sec][1] <= L->sec_frame[sec][0];
+}
+int vta_layered_section_at(const vta_layered *L, float song) {
+	if (!L->nsec)
+		return -1;
+	if (song < 0.0f) {
+		for (int k = 0; k < L->nsec; k++)
+			if (L->sec_frame[k][1] > L->sec_frame[k][0])
+				return k;
+		return -1;
+	}
+	for (int k = L->nsec - 1; k >= 0; k--)
+		if (song >= L->sec_song[k][0] && song < L->sec_song[k][1])
+			return k;
+	return -1;
+}
+float vta_layered_section_start(const vta_layered *L, int sec) {
+	return L->sec_song[sec][0];
+}
+
+/* The step (with its fraction: the layers move smoothly between keys) at `t` seconds: into song
+ * section `sec` (its steps round and round), or (sec < 0) from the start, round from the loop
+ * start after the first pass. */
+float vta_layered_step(const vta_layered *L, int sec, float t) {
+	float k = t * L->fps;
+	k = k < 0.0f ? 0.0f : k;
+	if (sec >= 0) {
+		int a = L->sec_frame[sec][0], b = L->sec_frame[sec][1];
+		b = b > L->count ? L->count : b;
+		if (b <= a)
+			return (float)a;
+		float span = (float)(b - a);
+		return (float)a + (k - span * (float)(int)(k / span));
+	}
+	if (k >= (float)L->count) {
+		float span = (float)(L->count - L->loop_start);
+		k = span > 0.0f ? (float)L->loop_start + (k - (float)L->count) - span * (float)(int)((k - (float)L->count) / span) : 0.0f;
+	}
+	return k;
+}
+
+/* Layer l at step s: 1 and its picture and place (centre, size; screen px of the 960 x 544 it was
+ * made for) when it shows, else 0. Between two shown keys it moves in a straight line. */
+int vta_layered_at(const vta_layered *L, int l, float s, void **tex, float *x, float *y, float *w, float *h) {
+	if (!L || l < 0 || l >= L->nlay || !L->lnum[l])
+		return 0;
+	const unsigned char *k0 = L->keys + L->lfirst[l] * 16;
+	int n = L->lnum[l], lo = 0, hi = n - 1, i = -1;
+	while (lo <= hi) {
+		int mid = (lo + hi) >> 1;
+		if ((float)le32(k0 + mid * 16) <= s + 1e-4f)
+			i = mid, lo = mid + 1;
+		else
+			hi = mid - 1;
+	}
+	if (i < 0)
+		return 0;
+	const unsigned char *k = k0 + i * 16;
+	unsigned pic = le16(k + 4);
+	if ((le16(k + 14) & 1) || pic >= (unsigned)L->npic)
+		return 0;
+	float kx = (float)(short)le16(k + 6), ky = (float)(short)le16(k + 8), kw = (float)le16(k + 10), kh = (float)le16(k + 12);
+	if (i + 1 < n) {
+		const unsigned char *nk = k + 16;
+		unsigned s0 = le32(k), s1 = le32(nk);
+		if (!(le16(nk + 14) & 1) && s1 > s0) {
+			float f = (s - (float)s0) / (float)(s1 - s0);
+			f = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
+			kx += ((float)(short)le16(nk + 6) - kx) * f;
+			ky += ((float)(short)le16(nk + 8) - ky) * f;
+			kw += ((float)le16(nk + 10) - kw) * f;
+			kh += ((float)le16(nk + 12) - kh) * f;
+		}
+	}
+	*tex = L->tex[pic];
+	*x = kx, *y = ky, *w = kw, *h = kh;
+	return 1;
 }
 
 /* Whether a picture / video file is solid: 1 no see-through colour (an 8-bit PNG's tRNS all 255,

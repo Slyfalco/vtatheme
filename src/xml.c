@@ -1069,6 +1069,12 @@ static int parse_effect(element *ef, vta_effect *x) {
 				}
 				x->max = grid > FX_MAX_SPRITES ? FX_MAX_SPRITES : grid;
 			}
+			/* a layered video (.vtl): one sprite per layer showing at a time, inside its track's box */
+			int il = (int)sceClibStrnlen(x->image, sizeof x->image);
+			if (il > 4 && x->image[il - 4] == '.' && (x->image[il - 3] | 32) == 'v' && (x->image[il - 2] | 32) == 't' && (x->image[il - 1] | 32) == 'l') {
+				x->tile = 0;
+				x->max = FX_MAX_SPRITES;
+			}
 		}
 	}
 	/* <WaveRender>: our own wave in the stock wave's place. One sprite showing the rendered picture.

@@ -67,7 +67,9 @@ const vta_star *vta_video_stars(vta_video *v);
 int vta_video_morph(vta_video *v, const vta_wavefx *g, float secs);
 typedef struct vta_layered vta_layered;
 vta_layered *vta_layered_open(const char *path, void **own);
-void vta_layered_close(vta_layered *L);
+void vta_layered_close(vta_layered *L, int free_memory);
+void vta_layered_note(vta_layered *L);
+void vta_vtl_log(const char *text);
 int vta_layered_shown(const vta_layered *L);
 void *vta_layered_first(const vta_layered *L);
 void vta_layered_size(const vta_layered *L, int *w, int *h);
@@ -371,10 +373,8 @@ static int drop_picture(int i, int force) {
 		if (shown && !force)
 			return 0; /* a sprite still shows one of its pictures */
 		tex_loading[i] = 0;
-		vta_layered_close(lay[i]); /* the loader stops before the pictures go */
+		vta_layered_close(lay[i], !shown); /* the loader stops before the pictures go */
 		lay[i] = NULL;
-		if (!shown && tex_own[i])
-			vta_own_free(tex_own[i]);
 		tex[i] = NULL;
 		tex_own[i] = NULL;
 		tex_frames[i] = 0;
@@ -717,6 +717,13 @@ static void *effect_tex(int i) {
 		if (is_layered(T->effects[i].image)) {
 			/* a layered video: its set-up read here, its pictures filled by the loader */
 			lay[i] = vta_layered_open(path, &tex_own[i]);
+			if (!lay[i] && tex_tries[i] == 0) {
+				char note[100];
+				sceClibSnprintf(note, sizeof(note), "effect %d: %s not opened (own memory short: %d)", T->effects[i].id,
+				                T->effects[i].image, vta_own_take_short());
+				vta_vtl_log(note);
+				vta_own_note_short(); /* (put back: settle reads it) */
+			}
 			tex[i] = lay[i] ? vta_layered_first(lay[i]) : NULL;
 			tex_loading[i] = lay[i] != NULL;
 			settle(i);
@@ -1314,6 +1321,14 @@ static void draw_layered(slot_state *s, int j, const vta_effect *e, const vta_la
 		}
 		vta_fx_z(0.0f);
 	}
+	static int drawn_told;
+	if (drawn_told < 3 && (used || step >= 0.0f)) {
+		drawn_told++;
+		char note[140];
+		sceClibSnprintf(note, sizeof(note), "draw: step %d, on %d, alpha %d%%, box %dx%d, %d sprites, budget %d", (int)step, on,
+		                (int)(a * 100.0f), on ? (int)v.w : 0, on ? (int)v.h : 0, used, *budget);
+		vta_vtl_log(note);
+	}
 	for (int k = used; k < e->max; k++) {
 		particle *q = &s->p[j][k];
 		if (!q->shown)
@@ -1422,7 +1437,8 @@ static void draw_pass(slot_state *s, void *layer, int *budget, int front) {
 		}
 		void *t = effect_tex(s->fx[j]);
 		if (t && lay[s->fx[j]] && e->kind == 1) {
-			const vta_layered *L = lay[s->fx[j]];
+			vta_layered *L = lay[s->fx[j]];
+			vta_layered_note(L);
 			draw_layered(s, j, e, L, layered_step_now(s, j, e, L), layer, base, budget);
 			base += e->max + e->stars;
 			continue;

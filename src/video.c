@@ -2352,7 +2352,23 @@ int vta_loader_poll(void *owner, int *first_failed) {
 #define LAY_MAX_LAYERS 2048
 #define LAY_MAX_KEYS   65536
 
-int vta_pictures_sized(int count, const unsigned char *table, int stride, void **handle, void **texs, void **pals);
+int vta_pictures_sized(int count, const unsigned char *table, int stride, void **handles, int max_handles, void **texs, void **pals);
+#define LAY_BLOCKS 6
+
+/* A short record of what layered videos did (ur0:data/vtatheme/vtl_log.txt, a few lines a boot):
+ * SceShell's thread only (the loader's results are kept and written from there). */
+static int vtl_lines;
+void vta_vtl_log(const char *text) {
+	if (vtl_lines >= 40)
+		return;
+	vtl_lines++;
+	SceUID fd = sceIoOpen("ur0:data/vtatheme/vtl_log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+	if (fd < 0)
+		return;
+	sceIoWrite(fd, text, sceClibStrnlen(text, 200));
+	sceIoWrite(fd, "\n", 1);
+	sceIoClose(fd);
+}
 void vta_own_free(void *handle);
 int vta_tex_release(void *tex);
 
@@ -2372,8 +2388,11 @@ typedef struct vta_layered {
 	void **tex;
 	unsigned char **pix, **pal;
 	unsigned data_at, packed_max;
-	void *own;
+	void *own[LAY_BLOCKS];            /* the pictures' memory (own[0] owns the loader's job) */
+	int nown;
 	volatile int cancel;              /* closing: the loader stops between pictures */
+	volatile int decoded;             /* the loader's answer: 0 working, 1 all in, -1 some failed */
+	volatile int bad_pics;
 	char path[PATH_LEN + 80];
 } vta_layered;
 static vta_layered lays[LAY_SLOTS];
@@ -2385,13 +2404,15 @@ static unsigned le32(const unsigned char *b) {
 	return b[0] | b[1] << 8 | b[2] << 16 | (unsigned)b[3] << 24;
 }
 
-void vta_layered_close(vta_layered *L);
+void vta_layered_close(vta_layered *L, int free_memory);
 
 /* Opens a .vtl: its set-up read, its pictures made (empty: they show once the loader has filled
- * them) in one block of the plugin's own memory (*own), the loader asked to fill them. NULL on
- * failure (short of memory: vta_own_take_short says so). */
+ * them) in blocks of the plugin's own memory (*own: the first, whose loader job fills them all),
+ * the loader asked to fill them. NULL on failure (short of memory: vta_own_take_short says so). */
 vta_layered *vta_layered_open(const char *path, void **own) {
 	*own = NULL;
+	char note[160];
+	const char *why = "no slot";
 	vta_layered *L = NULL;
 	for (int i = 0; i < LAY_SLOTS && !L; i++)
 		if (!lays[i].used)
@@ -2404,6 +2425,7 @@ vta_layered *vta_layered_open(const char *path, void **own) {
 	sceClibSnprintf(L->path, sizeof(L->path), "%s", path);
 	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
 	unsigned char hd[32];
+	why = "header";
 	if (fd < 0 || sceIoRead(fd, hd, 32) != 32 || sceClibMemcmp(hd, "VTL1", 4) != 0)
 		goto fail;
 	L->w = (int)le16(hd + 4);
@@ -2420,6 +2442,7 @@ vta_layered *vta_layered_open(const char *path, void **own) {
 		goto fail;
 	if (L->loop_start < 0 || L->loop_start >= L->count)
 		L->loop_start = 0;
+	why = "timing";
 	unsigned at = 32;
 	if (flags & 2) {
 		unsigned n = 0;
@@ -2441,6 +2464,7 @@ vta_layered *vta_layered_open(const char *path, void **own) {
 		}
 		at += 16 + n * 16;
 	}
+	why = "set-up memory";
 	/* the set-up, and room for each layer's first key and each picture's pointers after it */
 	unsigned meta = (unsigned)L->npic * 12 + (unsigned)L->nlay * 4 + (unsigned)L->nkeys * 16;
 	unsigned extra = (unsigned)L->nlay * 6 + 4 + (unsigned)L->npic * 12;
@@ -2458,6 +2482,7 @@ vta_layered *vta_layered_open(const char *path, void **own) {
 	}
 	unsigned char *m;
 	sceKernelGetMemBlockBase(L->meta_blk, (void **)&m);
+	why = "set-up read";
 	if (sceIoRead(fd, m, meta) != (int)meta)
 		goto fail;
 	L->data_at = at + meta;
@@ -2476,8 +2501,10 @@ vta_layered *vta_layered_open(const char *path, void **own) {
 		L->lnum[l] = (unsigned short)le16(counts + l * 4);
 		first += L->lnum[l];
 	}
+	why = "layers";
 	if (first != (unsigned)L->nkeys)
 		goto fail;
+	why = "picture table";
 	for (int k = 0; k < L->npic; k++) {
 		const unsigned char *e = L->ptab + k * 12;
 		unsigned w = le16(e), h = le16(e + 2), n = le32(e + 8);
@@ -2487,28 +2514,51 @@ vta_layered *vta_layered_open(const char *path, void **own) {
 	}
 	sceIoClose(fd);
 	fd = -1;
-	if (vta_pictures_sized(L->npic, L->ptab, 12, own, L->tex, (void **)L->pal) != 0)
+	why = "picture memory";
+	L->nown = vta_pictures_sized(L->npic, L->ptab, 12, L->own, LAY_BLOCKS, L->tex, (void **)L->pal);
+	if (L->nown < 1) {
+		L->nown = 0;
 		goto fail;
-	L->own = *own;
+	}
+	why = "picture pixels";
 	for (int k = 0; k < L->npic; k++) {
 		L->pix[k] = vta_tex_pixels(L->tex[k]);
 		if (!L->pix[k])
 			goto fail;
 	}
+	why = "loader";
 	q_lay = L;
-	int job = loader_queue(L->own, 0, path, NULL, 0, NULL, L->w, L->h, 3);
+	int job = loader_queue(L->own[0], 0, path, NULL, 0, NULL, L->w, L->h, 3);
 	q_lay = NULL;
 	if (job < 0)
 		goto fail;
+	*own = L->own[0];
+	sceClibSnprintf(note, sizeof(note), "open ok: %d pictures in %d blocks, %d layers, %d keys, %d steps", L->npic, L->nown,
+	                L->nlay, L->nkeys, L->count);
+	vta_vtl_log(note);
 	return L;
 fail:
+	sceClibSnprintf(note, sizeof(note), "open failed at %s (pictures %d, layers %d)", why, L ? L->npic : 0, L ? L->nlay : 0);
+	vta_vtl_log(note);
 	if (fd >= 0)
 		sceIoClose(fd);
-	vta_layered_close(L);
-	if (*own)
-		vta_own_free(*own);
+	vta_layered_close(L, 1);
 	*own = NULL;
 	return NULL;
+}
+
+/* The loader's answer for it, once (SceShell's thread): logged. */
+void vta_layered_note(vta_layered *L) {
+	static vta_layered *told[LAY_SLOTS];
+	if (!L || !L->decoded)
+		return;
+	int slot = (int)(L - lays);
+	if (slot < 0 || slot >= LAY_SLOTS || told[slot] == L)
+		return;
+	told[slot] = L;
+	char note[120];
+	sceClibSnprintf(note, sizeof(note), "pictures %s (%d not unpacked)", L->decoded > 0 ? "all in" : "failed", L->bad_pics);
+	vta_vtl_log(note);
 }
 
 /* The loader's part: every picture unpacked into its own (palette last). Stops when the video is
@@ -2518,12 +2568,17 @@ static int lay_decode(load_job *j) {
 	if (!L || !L->used)
 		return -1;
 	SceUID fd = sceIoOpen(L->path, SCE_O_RDONLY, 0);
-	if (fd < 0)
+	if (fd < 0) {
+		L->bad_pics = L->npic;
+		L->decoded = -1;
 		return -1;
+	}
 	unsigned bytes = (L->packed_max + VID_CHUNK + 0xFFF) & ~0xFFFu;
 	SceUID blk = sceKernelAllocMemBlock("vtatheme_vtlz", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes, NULL);
 	if (blk < 0) {
 		sceIoClose(fd);
+		L->bad_pics = L->npic;
+		L->decoded = -1;
 		return -1;
 	}
 	unsigned char *packed, *chunk;
@@ -2534,14 +2589,14 @@ static int lay_decode(load_job *j) {
 		const unsigned char *e = L->ptab + k * 12;
 		unsigned px = le16(e) * le16(e + 2), n = le32(e + 8);
 		if (sceIoLseek(fd, L->data_at + le32(e + 4), SCE_SEEK_SET) < 0) {
-			bad = 1;
+			bad = 1, L->bad_pics++;
 			continue;
 		}
 		int got = 0, r;
 		while (got < (int)n && (r = sceIoRead(fd, packed + got, n - got)) > 0)
 			got += r;
 		if (got != (int)n || z_begin(&load_dec) < 0) {
-			bad = 1;
+			bad = 1, L->bad_pics++;
 			continue;
 		}
 		load_dec.zs.next_in = packed;
@@ -2550,7 +2605,7 @@ static int lay_decode(load_job *j) {
 		load_dec.zs.avail_out = 1024;
 		int z = inflate(&load_dec.zs, Z_NO_FLUSH);
 		if ((z != Z_OK && z != Z_STREAM_END) || load_dec.zs.avail_out != 0) {
-			bad = 1;
+			bad = 1, L->bad_pics++;
 			continue;
 		}
 		unsigned out = 0;
@@ -2573,25 +2628,29 @@ static int lay_decode(load_job *j) {
 		if (ok && !L->cancel)
 			sceClibMemcpy(L->pal[k], load_pal, 1024); /* last: the picture shows whole */
 		else
-			bad = 1;
+			bad = 1, L->bad_pics++;
 	}
 	sceKernelFreeMemBlock(blk);
 	sceIoClose(fd);
+	L->decoded = bad || L->cancel ? -1 : 1;
 	return bad || L->cancel ? -1 : 0;
 }
 
-/* Before its pictures' memory goes: the loader stopped, the pictures dropped, the set-up freed.
- * The pictures' memory (own) is the caller's to free, once no sprite shows them. */
-void vta_layered_close(vta_layered *L) {
+/* Before its pictures' memory goes: the loader stopped, the pictures dropped, the set-up freed,
+ * and (free_memory: no sprite shows them any more) the pictures' memory. */
+void vta_layered_close(vta_layered *L, int free_memory) {
 	if (!L || !L->used)
 		return;
 	L->cancel = 1;
 	__sync_synchronize();
-	if (L->own)
-		vta_loader_forget(L->own);
+	if (L->own[0])
+		vta_loader_forget(L->own[0]);
 	for (int k = 0; L->tex && k < L->npic; k++)
 		if (L->tex[k])
 			vta_tex_release(L->tex[k]), L->tex[k] = NULL;
+	for (int b = 0; free_memory && b < L->nown; b++)
+		if (L->own[b])
+			vta_own_free(L->own[b]);
 	if (L->meta_blk >= 0) {
 		sceKernelFreeMemBlock(L->meta_blk);
 		vta_own_unreserve(L->meta_bytes);
@@ -2697,8 +2756,10 @@ int vta_layered_at(const vta_layered *L, int l, float s, void **tex, float *x, f
 			f = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
 			kx += ((float)(short)le16(nk + 6) - kx) * f;
 			ky += ((float)(short)le16(nk + 8) - ky) * f;
-			kw += ((float)le16(nk + 10) - kw) * f;
-			kh += ((float)le16(nk + 12) - kh) * f;
+			if (le16(nk + 4) == pic) { /* towards another picture only its place moves */
+				kw += ((float)le16(nk + 10) - kw) * f;
+				kh += ((float)le16(nk + 12) - kh) * f;
+			}
 		}
 	}
 	*tex = L->tex[pic];

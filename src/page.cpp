@@ -565,7 +565,7 @@ extern "C" void paf_surface_pool_ctor(void *self, void *addr, int size, const ch
 extern "C" void paf_surface_pool_dtor(void *self) asm("_ZN3paf5graph11SurfacePoolD1Ev");
 extern "C" void paf_delete(void *p) asm("_ZdlPv");
 
-#define OWN_POOLS     8
+#define OWN_POOLS     16
 // Everything the plugin takes from SceShell's memory for pictures and video together (own picture
 // blocks + video read-ahead). 0.11c: a block of 104 KB was refused with ~2.2 MB in use, so SceShell's
 // whole budget is about that; this leaves it room for its own work.
@@ -832,49 +832,67 @@ fail:
 	return -1;
 }
 
-// count pictures of different sizes (a layered video's): 8-bit, a 256-colour palette each, in one
-// block of the plugin's own memory. table: count entries `stride` bytes apart, each starting with
-// u16 w, u16 h (little endian; w a multiple of 16). 0 on success.
-extern "C" int vta_pictures_sized(int count, const unsigned char *table, int stride, void **handle, void **texs, void **pals) {
-	*handle = NULL;
-	unsigned total = OWN_SLACK;
-	for (int k = 0; k < count; k++) {
-		const unsigned char *e = table + k * stride;
-		total += (unsigned)(e[0] | e[1] << 8) * (unsigned)(e[2] | e[3] << 8) + 2048; /* + palette and alignment */
-		texs[k] = NULL;
-	}
-	own_pool *p = own_make(total);
-	if (!p)
-		return -1;
-	for (int k = 0; k < count; k++) {
-		const unsigned char *e = table + k * stride;
-		int w = e[0] | e[1] << 8, h = e[2] | e[3] << 8;
-		void *s = paf_new(SURFACE_ALLOC), *c = paf_new(CLUT_ALLOC);
-		if (!obj(s) || !obj(c))
-			goto fail;
-		sceClibMemset(s, 0, SURFACE_ALLOC);
-		sceClibMemset(c, 0, CLUT_ALLOC);
-		paf_surface_ctor(s, (graph::SurfacePool *)p->pool, w, h, ImageMode_index8, ImageOrder_Linear, 1, 1, false);
-		paf_surface_add_ref(s);
-		texs[k] = s;
-		paf_clut_ctor(c, p->pool, ImageMode_RGBA8888, 256);
-		void *pal = *(void **)((char *)c + 0x24);
-		if (!pal)
-			goto fail;
-		SurfaceRef ref = {c};
-		paf_surface_attach_clut(s, &ref);
-		sceClibMemset(pal, 0, 1024);
-		pals[k] = pal;
-	}
-	*handle = p;
-	return 0;
-fail:
+// count pictures of different sizes (a layered video's): 8-bit, a 256-colour palette each, over
+// blocks of the plugin's own memory of at most PIECE bytes (a picture bigger than that gets one of
+// its own): the home screen can't be counted on for one block much over 1 MB once its memory has
+// been used (measured 1008 KB), so a big layered video in one block didn't load at all.
+// table: count entries `stride` bytes apart, each starting with u16 w, u16 h (little endian; w a
+// multiple of 16). handles[] gets each block (at most max_handles). The number of blocks, or -1.
+#define PIECE (512 * 1024)
+extern "C" int vta_pictures_sized(int count, const unsigned char *table, int stride, void **handles, int max_handles,
+                                  void **texs, void **pals) {
+	int nh = 0;
 	for (int k = 0; k < count; k++)
-		if (texs[k]) {
-			paf_surface_release(texs[k]);
-			texs[k] = NULL;
+		texs[k] = NULL;
+	int k = 0;
+	while (k < count) {
+		/* the next pictures that fit one block */
+		unsigned total = OWN_SLACK;
+		int end = k;
+		while (end < count) {
+			const unsigned char *e = table + end * stride;
+			unsigned need = (unsigned)(e[0] | e[1] << 8) * (unsigned)(e[2] | e[3] << 8) + 2048; /* + palette, alignment */
+			if (end > k && total + need > PIECE)
+				break;
+			total += need;
+			end++;
 		}
-	own_free(p);
+		if (nh >= max_handles)
+			goto fail;
+		own_pool *p = own_make(total);
+		if (!p)
+			goto fail;
+		handles[nh++] = p;
+		for (; k < end; k++) {
+			const unsigned char *e = table + k * stride;
+			int w = e[0] | e[1] << 8, h = e[2] | e[3] << 8;
+			void *s = paf_new(SURFACE_ALLOC), *c = paf_new(CLUT_ALLOC);
+			if (!obj(s) || !obj(c))
+				goto fail;
+			sceClibMemset(s, 0, SURFACE_ALLOC);
+			sceClibMemset(c, 0, CLUT_ALLOC);
+			paf_surface_ctor(s, (graph::SurfacePool *)p->pool, w, h, ImageMode_index8, ImageOrder_Linear, 1, 1, false);
+			paf_surface_add_ref(s);
+			texs[k] = s;
+			paf_clut_ctor(c, p->pool, ImageMode_RGBA8888, 256);
+			void *pal = *(void **)((char *)c + 0x24);
+			if (!pal)
+				goto fail;
+			SurfaceRef ref = {c};
+			paf_surface_attach_clut(s, &ref);
+			sceClibMemset(pal, 0, 1024);
+			pals[k] = pal;
+		}
+	}
+	return nh;
+fail:
+	for (int q = 0; q < count; q++)
+		if (texs[q]) {
+			paf_surface_release(texs[q]);
+			texs[q] = NULL;
+		}
+	for (int q = 0; q < nh; q++)
+		own_free((own_pool *)handles[q]);
 	return -1;
 }
 

@@ -1070,8 +1070,7 @@ static int parse_effect(element *ef, vta_effect *x) {
 				x->max = grid > FX_MAX_SPRITES ? FX_MAX_SPRITES : grid;
 			}
 			/* a layered video (.vtl): one sprite per layer showing at a time, inside its track's box */
-			int il = (int)sceClibStrnlen(x->image, sizeof x->image);
-			if (il > 4 && x->image[il - 4] == '.' && (x->image[il - 3] | 32) == 'v' && (x->image[il - 2] | 32) == 't' && (x->image[il - 1] | 32) == 'l') {
+			if (vta_ends_with(x->image, ".vtl")) {
 				x->tile = 0;
 				x->max = FX_MAX_SPRITES;
 			}
@@ -1221,11 +1220,7 @@ static void read_bgm_loop(const char *dir, span name, vta_theme *t) {
 		sceClibStrncpy(path, file, sizeof(path) - 1); /* a full path (ux0:...) */
 	else
 		sceClibSnprintf(path, sizeof(path), "%s/%s", dir, file);
-	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-	if (fd < 0)
-		return;
-	int n = sceIoRead(fd, h, sizeof(h));
-	sceIoClose(fd);
+	int n = vta_read_head(path, h, sizeof(h));
 	if (n < 12 || sceClibMemcmp(h, "RIFF", 4) || sceClibMemcmp(h + 8, "WAVE", 4))
 		return;
 	unsigned rate = 0, total = 0, delay = 0, ls = 0, le = 0;
@@ -1491,13 +1486,9 @@ int theme_load(const char *dir, vta_theme *t, int (*get_base)(int, void *)) {
 		}
 	}
 	int have_old = 0, solid_new = 0;
-	SceUID cf = sceIoOpen(SOLID_CACHE, SCE_O_RDONLY, 0);
-	if (cf >= 0) {
-		have_old = sceIoRead(cf, &old, sizeof old) == (int)sizeof old && old.magic == SOLID_MAGIC && old.size == c.size &&
-		           c.size > 0 && sceClibMemcmp(&old.mtime, &c.mtime, sizeof c.mtime) == 0 &&
-		           sceClibStrncmp(old.dir, c.dir, sizeof c.dir) == 0;
-		sceIoClose(cf);
-	}
+	have_old = vta_read_head(SOLID_CACHE, &old, sizeof old) == (int)sizeof old && old.magic == SOLID_MAGIC && old.size == c.size &&
+	           c.size > 0 && sceClibMemcmp(&old.mtime, &c.mtime, sizeof c.mtime) == 0 &&
+	           sceClibStrncmp(old.dir, c.dir, sizeof c.dir) == 0;
 	for (int i = 0; i < t->effect_count; i++) {
 		vta_effect *x = &t->effects[i];
 		if (x->hide_wave != 2)
@@ -1520,7 +1511,7 @@ int theme_load(const char *dir, vta_theme *t, int (*get_base)(int, void *)) {
 		x->covers = r == 1;
 	}
 	if (solid_new && c.size > 0) {
-		cf = sceIoOpen(SOLID_CACHE, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+		SceUID cf = sceIoOpen(SOLID_CACHE, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
 		if (cf >= 0) {
 			sceIoWrite(cf, &c, sizeof c);
 			sceIoClose(cf);

@@ -320,27 +320,9 @@ static void *star_tex(void) {
 }
 
 /* DDS / GXT pictures (stored GPU formats) are the big ones: backdrops, patterns. */
-static int is_video(const char *name) {
-	int n = sceClibStrnlen(name, 64);
-	const char *e = name + n - 4;
-	return n > 4 && e[0] == '.' && (e[1] | 32) == 'v' && (e[2] | 32) == 't' && (e[3] | 32) == 'v';
-}
-
-static int is_layered(const char *name) {
-	int n = sceClibStrnlen(name, 64);
-	const char *e = name + n - 4;
-	return n > 4 && e[0] == '.' && (e[1] | 32) == 'v' && (e[2] | 32) == 't' && (e[3] | 32) == 'l';
-}
-
-static int is_big_format(const char *name) {
-	int n = sceClibStrnlen(name, 64);
-	if (n < 4)
-		return 0;
-	const char *e = name + n - 4;
-	int dds = (e[1] | 32) == 'd' && (e[2] | 32) == 'd' && (e[3] | 32) == 's';
-	int gxt = (e[1] | 32) == 'g' && (e[2] | 32) == 'x' && (e[3] | 32) == 't';
-	return e[0] == '.' && (dds || gxt);
-}
+#define is_video(name) vta_ends_with(name, ".vtv")
+#define is_layered(name) vta_ends_with(name, ".vtl")
+#define is_big_format(name) (vta_ends_with(name, ".dds") || vta_ends_with(name, ".gxt"))
 
 /* Drops effect i's hold on its picture. A big picture's own memory is freed only when nothing
  * else holds the picture (another effect sharing it, or a sprite still showing it): until then

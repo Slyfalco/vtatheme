@@ -74,15 +74,9 @@ static int png_file_ok(const char *path) {
 	if (sceIoGetstat(path, &st) < 0 || st.st_size <= 26 || st.st_size > ICON_FILE_MAX)
 		return 0;
 	unsigned char b[26];
-	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-	if (fd < 0)
+	unsigned w, h;
+	if (!vta_png_size(b, vta_read_head(path, b, sizeof(b)), &w, &h))
 		return 0;
-	int n = sceIoRead(fd, b, sizeof(b));
-	sceIoClose(fd);
-	if (n != (int)sizeof(b) || sceClibMemcmp(b, "\x89PNG", 4) != 0 || sceClibMemcmp(b + 12, "IHDR", 4) != 0)
-		return 0;
-	unsigned w = (unsigned)b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19];
-	unsigned h = (unsigned)b[20] << 24 | b[21] << 16 | b[22] << 8 | b[23];
 	return w == ICON_SIZE && h == ICON_SIZE && b[24] == 8 && b[25] == 3;
 }
 

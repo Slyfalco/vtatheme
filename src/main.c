@@ -109,6 +109,33 @@ void vta_touch(const char *path) {
 		sceIoClose(fd);
 }
 
+int vta_read_head(const char *path, void *buf, int n) {
+	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+	if (fd < 0)
+		return -1;
+	int got = sceIoRead(fd, buf, n);
+	sceIoClose(fd);
+	return got;
+}
+
+int vta_ends_with(const char *s, const char *ext) {
+	int n = sceClibStrnlen(s, PATH_LEN + 80);
+	if (n <= 4)
+		return 0;
+	for (int i = 0; i < 4; i++)
+		if ((s[n - 4 + i] | 32) != ext[i])
+			return 0;
+	return 1;
+}
+
+int vta_png_size(const unsigned char *b, int n, unsigned *w, unsigned *h) {
+	if (n < 26 || sceClibMemcmp(b, "\x89PNG", 4) != 0 || sceClibMemcmp(b + 12, "IHDR", 4) != 0)
+		return 0;
+	*w = (unsigned)b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19];
+	*h = (unsigned)b[20] << 24 | b[21] << 16 | b[22] << 8 | b[23];
+	return 1;
+}
+
 SceUID vta_read_file(const char *path, int max, const char *name, int extra, void **buf, int *size, int *got) {
 	SceIoStat st;
 	if (sceIoGetstat(path, &st) < 0 || st.st_size <= 0 || st.st_size > max)

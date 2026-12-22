@@ -162,12 +162,7 @@ void choices_load(const char *dir, int keep_saved) {
 	sceClibStrncpy(choice_theme, dir, PATH_LEN - 1);
 	choice_theme[PATH_LEN - 1] = 0;
 	static char buf[2048];
-	int n = 0;
-	SceUID fd = keep_saved ? sceIoOpen(CHOICES_PATH, SCE_O_RDONLY, 0) : -1;
-	if (fd >= 0) {
-		n = sceIoRead(fd, buf, sizeof(buf) - 1);
-		sceIoClose(fd);
-	}
+	int n = keep_saved ? vta_read_head(CHOICES_PATH, buf, sizeof(buf) - 1) : 0;
 	if (n <= 0) {
 		if (!keep_saved)
 			sceIoRemove(CHOICES_PATH);
@@ -494,20 +489,8 @@ static int th_count;             /* pictures in th_own */
 static int th_of[TILE_MAX];      /* tile -> its picture, -1 none */
 
 int vta_vtv_thumb(const char *path, unsigned char *pix, int pitch, unsigned char *pal, int tw, int th);
-static int ends_with(const char *s, const char *ext) {
-	int n = sceClibStrnlen(s, 64);
-	if (n < 4)
-		return 0;
-	for (int i = 0; i < 4; i++)
-		if ((s[n - 4 + i] | 32) != ext[i])
-			return 0;
-	return 1;
-}
-static int is_vtv(const char *s) { return ends_with(s, ".vtv"); }
-static int is_png(const char *s) {
-	int n = sceClibStrnlen(s, 64);
-	return n > 4 && s[n - 4] == '.' && (s[n - 3] | 32) == 'p' && (s[n - 2] | 32) == 'n' && (s[n - 1] | 32) == 'g';
-}
+#define is_vtv(s) vta_ends_with(s, ".vtv")
+#define is_png(s) vta_ends_with(s, ".png")
 
 /* What a replacement tile shows: a WaveRender (drawn) or a PNG (scaled down). */
 static const vta_effect *tile_source(const vta_theme *t, int code) {
@@ -956,11 +939,7 @@ void vta_config_poll(void) {
 
 static void config_load(void) {
 	static char buf[2048];
-	SceUID fd = sceIoOpen(CONFIG_PATH, SCE_O_RDONLY, 0);
-	if (fd < 0)
-		return;
-	int n = sceIoRead(fd, buf, sizeof(buf) - 1);
-	sceIoClose(fd);
+	int n = vta_read_head(CONFIG_PATH, buf, sizeof(buf) - 1);
 	if (n <= 0)
 		return;
 	buf[n] = 0;

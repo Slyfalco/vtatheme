@@ -213,6 +213,53 @@ static int z_begin(png_dec *d) {
 	return 0;
 }
 
+/* Unpacks `want` bytes into out from the zlib stream that d was begun on, reading it from fd as it
+ * goes (*left bytes of it still in the file, a piece at a time into in, insz bytes): only a piece
+ * of the packed data is ever held. The bytes made (fewer only where the stream ends), -1 broken. */
+static int z_read(png_dec *d, SceUID fd, unsigned *left, unsigned char *in, unsigned insz, unsigned char *out, unsigned want) {
+	d->zs.next_out = out;
+	d->zs.avail_out = want;
+	while (d->zs.avail_out) {
+		if (!d->zs.avail_in && *left) {
+			int r = sceIoRead(fd, in, *left < insz ? *left : insz);
+			if (r <= 0)
+				return -1;
+			*left -= (unsigned)r;
+			d->zs.next_in = in;
+			d->zs.avail_in = (unsigned)r;
+		}
+		int z = inflate(&d->zs, Z_NO_FLUSH);
+		if (z == Z_STREAM_END)
+			break;
+		if (z != Z_OK)
+			return -1; /* (also: the file ended early) */
+	}
+	return (int)(want - d->zs.avail_out);
+}
+
+/* One packed picture (its palette, 1024 bytes, then px indices; zlib) from d's input, d begun
+ * and given its input (in memory: next_in / avail_in; from fd: *left bytes still in the file):
+ * unpacked a piece at a time into chunk (VID_CHUNK), then copied into pix (the GPU's memory,
+ * slow to read back as unpacking does). 0 when whole, its check sum right; stops when *cancel. */
+static int unpack_picture(png_dec *d, SceUID fd, unsigned *left, unsigned char *in, unsigned char *chunk, unsigned char *pal,
+                          unsigned char *pix, unsigned px, const volatile int *cancel) {
+	if (z_read(d, fd, left, in, VID_CHUNK, pal, 1024) != 1024)
+		return -1;
+	unsigned out = 0;
+	while (out < px) {
+		if (cancel && *cancel)
+			return -1;
+		unsigned c = px - out < VID_CHUNK ? px - out : VID_CHUNK;
+		int g = z_read(d, fd, left, in, VID_CHUNK, chunk, c);
+		if (g < (int)c || g <= 0)
+			return -1;
+		sceClibMemcpy(pix + out, chunk, c);
+		out += c;
+	}
+	unsigned char end;
+	return z_read(d, fd, left, in, VID_CHUNK, &end, 1) == 0 ? 0 : -1; /* (its end, and check sum, reached) */
+}
+
 /* An 8-bit indexed PNG (non-interlaced, w x h) of n bytes into pal (256 x RGBA, from PLTE + tRNS)
  * and pix (rows pitch bytes apart). Rows are unfiltered in d's cached rows, then copied out, so pix
  * may be a picture's uncached memory. 0 ok, -2 not 8-bit indexed of that size, -1 broken. */
@@ -1593,28 +1640,10 @@ static int read_frame(vta_video *v, int f, unsigned char *pal, unsigned char *pi
 	}
 	if (kind != 1 || z_begin(&v->dec) < 0)
 		return -1;
-	/* the palette into pal, then the indices straight into the picture */
 	v->dec.zs.next_in = v->packed + 8;
 	v->dec.zs.avail_in = bytes;
-	v->dec.zs.next_out = pal;
-	v->dec.zs.avail_out = 1024;
-	int z = inflate(&v->dec.zs, Z_NO_FLUSH);
-	if ((z != Z_OK && z != Z_STREAM_END) || v->dec.zs.avail_out != 0)
-		return -1;
-	unsigned out = 0;
-	for (;;) {
-		unsigned n = px - out < VID_CHUNK ? px - out : VID_CHUNK;
-		v->dec.zs.next_out = v->chunk;
-		v->dec.zs.avail_out = n;
-		z = inflate(&v->dec.zs, Z_NO_FLUSH);
-		unsigned got = n - v->dec.zs.avail_out;
-		sceClibMemcpy(pix + out, v->chunk, got);
-		out += got;
-		if (z == Z_STREAM_END)
-			return out == px ? 0 : -1;
-		if (z != Z_OK || out >= px || got == 0)
-			return -1;
-	}
+	unsigned none = 0;
+	return unpack_picture(&v->dec, -1, &none, NULL, v->chunk, pal, pix, px, NULL);
 }
 
 static int next_frame(const vta_video *v, int f) {
@@ -2129,15 +2158,13 @@ static int loader(SceSize args, void *argp) {
 			int ok = -1;
 			if (j->w == 0) { /* header only: an 8-bit indexed PNG's size */
 				unsigned char hd[33];
-				SceUID fd = sceIoOpen(j->path, SCE_O_RDONLY, 0);
-				int n = fd >= 0 ? sceIoRead(fd, hd, sizeof(hd)) : -1;
-				if (fd >= 0)
-					sceIoClose(fd);
-				if (n == 33 && sceClibMemcmp(hd, "\x89PNG", 4) == 0 && hd[24] == 8 && hd[25] == 3 && hd[28] == 0) {
-					j->w = (int)be32(hd + 16);
-					j->h = (int)be32(hd + 20);
+				unsigned pw, ph;
+				int png = vta_read_head(j->path, hd, sizeof(hd)) == 33 && vta_png_size(hd, 33, &pw, &ph);
+				if (png && hd[24] == 8 && hd[25] == 3 && hd[28] == 0) {
+					j->w = (int)pw;
+					j->h = (int)ph;
 					ok = 0;
-				} else if (n == 33 && sceClibMemcmp(hd, "\x89PNG", 4) == 0) {
+				} else if (png) {
 					j->w = -1; /* a PNG, not 8-bit indexed */
 				}
 				__sync_synchronize();
@@ -2521,30 +2548,6 @@ void vta_layered_note(vta_layered *L) {
 
 /* The loader's part: every picture unpacked into its own (palette last). Stops when the video is
  * being closed. 0 when all are in. */
-/* Unpacks `want` bytes into out from the zlib stream that d was begun on, reading it from fd as it
- * goes (*left bytes of it still in the file, a piece at a time into in, insz bytes): only a piece
- * of the packed data is ever held. The bytes made (fewer only where the stream ends), -1 broken. */
-static int z_read(png_dec *d, SceUID fd, unsigned *left, unsigned char *in, unsigned insz, unsigned char *out, unsigned want) {
-	d->zs.next_out = out;
-	d->zs.avail_out = want;
-	while (d->zs.avail_out) {
-		if (!d->zs.avail_in && *left) {
-			int r = sceIoRead(fd, in, *left < insz ? *left : insz);
-			if (r <= 0)
-				return -1;
-			*left -= (unsigned)r;
-			d->zs.next_in = in;
-			d->zs.avail_in = (unsigned)r;
-		}
-		int z = inflate(&d->zs, Z_NO_FLUSH);
-		if (z == Z_STREAM_END)
-			break;
-		if (z != Z_OK)
-			return -1; /* (also: the file ended early) */
-	}
-	return (int)(want - d->zs.avail_out);
-}
-
 static int lay_decode(load_job *j) {
 	vta_layered *L = j->lay;
 	if (!L || !L->used)
@@ -2564,24 +2567,9 @@ static int lay_decode(load_job *j) {
 	for (int k = 0; k < L->npic && !L->cancel; k++) {
 		const unsigned char *e = L->ptab + k * 12;
 		unsigned px = le16(e) * le16(e + 2), left = le32(e + 8);
+		int ok = sceIoLseek(fd, L->data_at + le32(e + 4), SCE_SEEK_SET) >= 0 && z_begin(&load_dec) == 0;
 		load_dec.zs.avail_in = 0;
-		if (sceIoLseek(fd, L->data_at + le32(e + 4), SCE_SEEK_SET) < 0 || z_begin(&load_dec) < 0 ||
-		    z_read(&load_dec, fd, &left, in, VID_CHUNK, load_pal, 1024) != 1024) {
-			bad = 1, L->bad_pics++;
-			continue;
-		}
-		unsigned out = 0;
-		while (out < px && !L->cancel) {
-			unsigned c = px - out < VID_CHUNK ? px - out : VID_CHUNK;
-			int g = z_read(&load_dec, fd, &left, in, VID_CHUNK, chunk, c);
-			if (g <= 0)
-				break;
-			sceClibMemcpy(L->pix[k] + out, chunk, (unsigned)g);
-			out += (unsigned)g;
-			if ((unsigned)g < c)
-				break;
-		}
-		if (out == px && !L->cancel)
+		if (ok && unpack_picture(&load_dec, fd, &left, in, chunk, load_pal, L->pix[k], px, &L->cancel) == 0 && !L->cancel)
 			sceClibMemcpy(L->pal[k], load_pal, 1024); /* last: the picture shows whole */
 		else
 			bad = 1, L->bad_pics++;
@@ -2916,12 +2904,8 @@ done:
  * on the 960x544 screen, shrunk to the tile, and blended (its palette alpha x the key's alpha) into
  * an RGB tile, then put back into 8-bit: a 6 x 7 x 6 colour cube with 4x4 ordered dithering. */
 int vta_vtv_thumb(const char *path, unsigned char *pix, int pitch, unsigned char *pal, int tw, int th);
-static int is_vtv_path(const char *s) {
-	int n = sceClibStrnlen(s, PATH_LEN + 80);
-	return n > 4 && s[n - 4] == '.' && (s[n - 3] | 32) == 'v' && (s[n - 2] | 32) == 't' && (s[n - 1] | 32) == 'v';
-}
 static int layer_decode(const vta_thumb_layer *L, unsigned char *idx, unsigned char *lpal, int rw, int rh) {
-	if (is_vtv_path(L->path))
+	if (vta_ends_with(L->path, ".vtv"))
 		return vta_vtv_thumb(L->path, idx, rw, lpal, rw, rh);
 	unsigned char *buf;
 	int size, got, r = -1;

@@ -22,6 +22,14 @@ void vta_touch(const char *path); /* makes an empty file (a marker) */
  * -1 on failure. Any thread. */
 SceUID vta_read_file(const char *path, int max, const char *name, int extra, void **buf, int *size, int *got);
 void *vta_memchr(const void *s, int c, unsigned int n);
+/* The first up to n bytes of a file into buf: how many (-1: it can't be opened). Any thread; no
+ * log, no memory of its own. */
+int vta_read_head(const char *path, void *buf, int n);
+/* Whether a name ends with ext (4 characters, lower case, the dot included: ".vtv"), any case. */
+int vta_ends_with(const char *s, const char *ext);
+/* A PNG's size from its first n bytes (>= 26: its IHDR): 1 and *w, *h; 0 not a PNG. b[24] is its
+ * bit depth, b[25] its colour type (8, 3: 8-bit indexed). */
+int vta_png_size(const unsigned char *b, int n, unsigned *w, unsigned *h);
 
 /* paf_wave.c: the Vita's own wave context (offsets from psp2wpp / psp2waveviewer, MIT). */
 int paf_wave_resolve(void);                       /* 0 when ScePaf is a known build */

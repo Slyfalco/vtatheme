@@ -11,7 +11,11 @@ endif()
 project(vtatheme C CXX ASM)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O2 -fno-builtin -std=gnu17")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O2 -fno-builtin -std=gnu17 -fno-math-errno")
+# (a Release build type would add -O3 after these: measured on the Vita, it made the plugin a third
+# bigger and its per-frame work no faster than -O2; -fno-math-errno: sqrtf stays one instruction)
+set(CMAKE_C_FLAGS_RELEASE "")
+set(CMAKE_CXX_FLAGS_RELEASE "")
 
 # Development builds (-DVTA_DEV=ON): crash markers that switch the plugin off after a crash.
 # Releases (the default, and the CI build) are tested on the Vita and have none.
@@ -30,10 +34,13 @@ add_executable(${PROJECT_NAME} src/main.c src/xml.c src/appdb.c src/paf_wave.c s
 # Paf's C++ headers (ScePaf-RE, a submodule; build input only, nothing of it is shipped).
 set(PAF_RE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ScePaf-RE/include" CACHE PATH "ScePaf-RE include folder")
 target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${PAF_RE_INCLUDE})
-# (Settings app code: runs rarely, so it's built small)
-set_source_files_properties(src/settings.c PROPERTIES COMPILE_OPTIONS "-Os")
+# (code that runs rarely: theme loading, the picker, Settings, start-up: built small; what runs
+# every frame (video.c, fx.c, music.c, anim.cpp, page.cpp) stays -O2: built small, the wave
+# drawing measured ~40% slower)
+set_source_files_properties(src/settings.c src/xml.c src/picker.c src/main.c src/appdb.c src/iconload.c src/tileart.c src/paf_wave.c
+  PROPERTIES COMPILE_OPTIONS "-Os")
 target_compile_options(${PROJECT_NAME} PRIVATE
-  "$<$<COMPILE_LANGUAGE:CXX>:-O2;-Wall;-fno-rtti;-fno-exceptions;-fno-builtin;-fshort-wchar;-fno-threadsafe-statics;-fno-sized-deallocation;-fpermissive;-Wno-unused-function;-Wno-sign-compare;-Wno-template-body;-D__declspec(x)=>")
+  "$<$<COMPILE_LANGUAGE:CXX>:-O2;-fno-math-errno;-Wall;-fno-rtti;-fno-exceptions;-fno-builtin;-fshort-wchar;-fno-threadsafe-statics;-fno-sized-deallocation;-fpermissive;-Wno-unused-function;-Wno-sign-compare;-Wno-template-body;-D__declspec(x)=>")
 
 target_link_libraries(${PROJECT_NAME}
   taihen_stub

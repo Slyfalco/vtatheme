@@ -718,10 +718,9 @@ static unsigned dds_need(const unsigned char *b, unsigned n) {
 static int png_index8_kept = 1; // measured on 3.60 (0.9c): Paf keeps them index8. Re-measured on the first decode
 static int png_checked;
 static unsigned png_need(const unsigned char *b, unsigned n, unsigned *w_out, unsigned *h_out) {
-	if (n < 33 || sceClibMemcmp(b, "\x89PNG", 4) != 0 || sceClibMemcmp(b + 12, "IHDR", 4) != 0)
+	unsigned w, h;
+	if (n < 33 || !vta_png_size(b, (int)n, &w, &h))
 		return 0;
-	unsigned w = (unsigned)b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19];
-	unsigned h = (unsigned)b[20] << 24 | b[21] << 16 | b[22] << 8 | b[23];
 	*w_out = w, *h_out = h;
 	if (!w || !h || w > 1024 || h > 1024)
 		return 0;
@@ -733,15 +732,9 @@ static unsigned png_need(const unsigned char *b, unsigned n, unsigned *w_out, un
 // Width x height of a PNG file (its header only), 0 if not a PNG.
 extern "C" unsigned vta_png_pixels(const char *path) {
 	unsigned char b[32];
-	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-	if (fd < 0)
+	unsigned w, h;
+	if (!vta_png_size(b, vta_read_head(path, b, sizeof(b)), &w, &h))
 		return 0;
-	int n = sceIoRead(fd, b, sizeof(b));
-	sceIoClose(fd);
-	if (n < 24 || sceClibMemcmp(b, "\x89PNG", 4) != 0)
-		return 0;
-	unsigned w = (unsigned)b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19];
-	unsigned h = (unsigned)b[20] << 24 | b[21] << 16 | b[22] << 8 | b[23];
 	return w <= 4096 && h <= 4096 ? w * h : 0;
 }
 
@@ -811,6 +804,36 @@ extern "C" int paf_surface_attach_clut(void *self, const SurfaceRef *clut)
 	asm("_ZN3paf5graph7Surface10AttachCLUTERKNS_13intrusive_ptrINS0_11SurfaceCLUTEEE");
 #define CLUT_ALLOC 0x100
 
+// One empty 8-bit picture of w x h in pool p, its palette (256 x RGBA, clear) in *pal. 0, or -1
+// (*tex then holds what was made, for release_texs).
+static int make_index8(own_pool *p, int w, int h, void **tex, void **pal) {
+	void *s = paf_new(SURFACE_ALLOC), *c = paf_new(CLUT_ALLOC);
+	if (!obj(s) || !obj(c))
+		return -1;
+	sceClibMemset(s, 0, SURFACE_ALLOC);
+	sceClibMemset(c, 0, CLUT_ALLOC);
+	paf_surface_ctor(s, (graph::SurfacePool *)p->pool, w, h, ImageMode_index8, ImageOrder_Linear, 1, 1, false);
+	paf_surface_add_ref(s);
+	*tex = s;
+	paf_clut_ctor(c, p->pool, ImageMode_RGBA8888, 256);
+	void *pl = *(void **)((char *)c + 0x24);
+	if (!pl)
+		return -1;
+	SurfaceRef ref = {c};
+	paf_surface_attach_clut(s, &ref);
+	sceClibMemset(pl, 0, 1024);
+	*pal = pl;
+	return 0;
+}
+
+static void release_texs(void **texs, int count) {
+	for (int k = 0; k < count; k++)
+		if (texs[k]) {
+			paf_surface_release(texs[k]);
+			texs[k] = NULL;
+		}
+}
+
 // count pictures of w x h (8-bit, 256-colour palette each) in one block of the plugin's own
 // memory. texs[k] gets each picture, pals[k] its palette (256 x 4 bytes, R G B A). 0 on success.
 extern "C" int vta_video_pictures(int w, int h, int count, void **handle, void **texs, void **pals) {
@@ -818,35 +841,14 @@ extern "C" int vta_video_pictures(int w, int h, int count, void **handle, void *
 	own_pool *p = own_make((unsigned)(w * h + 4096) * (unsigned)count + OWN_SLACK);
 	if (!p)
 		return -1;
-	for (int k = 0; k < count; k++) {
-		void *s = paf_new(SURFACE_ALLOC), *c = paf_new(CLUT_ALLOC);
-		if (!obj(s) || !obj(c)) {
-			goto fail;
+	for (int k = 0; k < count; k++)
+		if (make_index8(p, w, h, &texs[k], &pals[k]) < 0) {
+			release_texs(texs, count);
+			own_free(p);
+			return -1;
 		}
-		sceClibMemset(s, 0, SURFACE_ALLOC);
-		sceClibMemset(c, 0, CLUT_ALLOC);
-		paf_surface_ctor(s, (graph::SurfacePool *)p->pool, w, h, ImageMode_index8, ImageOrder_Linear, 1, 1, false);
-		paf_surface_add_ref(s);
-		texs[k] = s;
-		paf_clut_ctor(c, p->pool, ImageMode_RGBA8888, 256);
-		void *pal = *(void **)((char *)c + 0x24);
-		if (!pal)
-			goto fail;
-		SurfaceRef ref = {c};
-		paf_surface_attach_clut(s, &ref);
-		sceClibMemset(pal, 0, 1024);
-		pals[k] = pal;
-	}
 	*handle = p;
 	return 0;
-fail:
-	for (int k = 0; k < count; k++)
-		if (texs[k]) {
-			paf_surface_release(texs[k]);
-			texs[k] = NULL;
-		}
-	own_free(p);
-	return -1;
 }
 
 // count pictures of different sizes (a layered video's): 8-bit, a 256-colour palette each, over
@@ -882,32 +884,13 @@ extern "C" int vta_pictures_sized(int count, const unsigned char *table, int str
 		handles[nh++] = p;
 		for (; k < end; k++) {
 			const unsigned char *e = table + k * stride;
-			int w = e[0] | e[1] << 8, h = e[2] | e[3] << 8;
-			void *s = paf_new(SURFACE_ALLOC), *c = paf_new(CLUT_ALLOC);
-			if (!obj(s) || !obj(c))
+			if (make_index8(p, e[0] | e[1] << 8, e[2] | e[3] << 8, &texs[k], &pals[k]) < 0)
 				goto fail;
-			sceClibMemset(s, 0, SURFACE_ALLOC);
-			sceClibMemset(c, 0, CLUT_ALLOC);
-			paf_surface_ctor(s, (graph::SurfacePool *)p->pool, w, h, ImageMode_index8, ImageOrder_Linear, 1, 1, false);
-			paf_surface_add_ref(s);
-			texs[k] = s;
-			paf_clut_ctor(c, p->pool, ImageMode_RGBA8888, 256);
-			void *pal = *(void **)((char *)c + 0x24);
-			if (!pal)
-				goto fail;
-			SurfaceRef ref = {c};
-			paf_surface_attach_clut(s, &ref);
-			sceClibMemset(pal, 0, 1024);
-			pals[k] = pal;
 		}
 	}
 	return nh;
 fail:
-	for (int q = 0; q < count; q++)
-		if (texs[q]) {
-			paf_surface_release(texs[q]);
-			texs[q] = NULL;
-		}
+	release_texs(texs, count);
 	for (int q = 0; q < nh; q++)
 		own_free((own_pool *)handles[q]);
 	return -1;

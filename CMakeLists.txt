@@ -19,6 +19,11 @@ option(VTA_DEV "development build with crash markers" OFF)
 if(VTA_DEV)
   add_compile_definitions(VTA_DEV)
 endif()
+# Measurement builds (-DVTA_BENCH=ON): frame times logged, for comparing builds on the Vita.
+option(VTA_BENCH "measurement build" OFF)
+if(VTA_BENCH)
+  add_compile_definitions(VTA_BENCH)
+endif()
 
 add_executable(${PROJECT_NAME} src/main.c src/xml.c src/appdb.c src/paf_wave.c src/picker.c src/tileart.c src/fx.c src/music.c src/video.c src/iconload.c src/page.cpp src/anim.cpp src/settings.c src/vmath.c src/paf_stubs.S)
 

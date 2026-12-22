@@ -218,6 +218,27 @@ void vta_intro_tick(void);      /* each frame: it starts only with the home scre
                                  * screen, no app over it) */
 int vta_home_seen(void);        /* the home screen is in sight (page.cpp, main thread) */
 void vta_own_note_short(void);  /* a load failed for lack of memory: try it again later (page.cpp) */
+/* A video's song sections (.vtv and .vtl alike, video.c): each a stretch of song looping its
+ * frames / steps [a, b) (a == b: an empty one, nothing shows), on the song's time or (own_len > 0)
+ * on its own, round that long. */
+#define VID_SECTIONS 64
+typedef struct {
+	int n;
+	float own_len;
+	float song[VID_SECTIONS][2];
+	int frame[VID_SECTIONS][2];
+} vta_sections;
+int vta_section_at(const vta_sections *S, float song); /* -1 none; song < 0 (no music): the first with frames */
+
+/* Working memory counted in the plugin's budget with its pictures (page.cpp): every block a
+ * video keeps while it shows or loads goes through here, so the budget always knows it. All zero
+ * = none held. */
+typedef struct {
+	SceUID blk;
+	unsigned bytes;
+} vta_own_mem;
+void *vta_own_take(vta_own_mem *m, const char *name, unsigned bytes); /* its memory, or NULL (short: noted) */
+void vta_own_give(vta_own_mem *m);                                    /* back (none held: nothing) */
 
 static inline float vta_ramp(float e, float a, float b) {
 	float u = e <= a ? 0.0f : e >= b ? 1.0f : (e - a) / (b - a);

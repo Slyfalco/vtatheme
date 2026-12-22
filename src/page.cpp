@@ -595,18 +595,35 @@ extern "C" void vta_own_note_short(void) {
 	own_short = 1;
 }
 
-// Video read-ahead and other plugin memory counted against the same budget. 0 if it fits.
-extern "C" int vta_own_reserve(unsigned bytes) {
-	if (own_total + bytes > OWN_MAX_TOTAL) {
+extern "C" void *vta_own_take(vta_own_mem *m, const char *name, unsigned bytes) {
+	m->blk = 0;
+	m->bytes = 0;
+	bytes = (bytes + 0xFFF) & ~0xFFFu;
+	if (!bytes || own_total + bytes > OWN_MAX_TOTAL) {
 		own_short = 1;
-		return -1;
+		return NULL;
+	}
+	SceUID blk = sceKernelAllocMemBlock(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes, NULL);
+	void *base = NULL;
+	if (blk < 0 || sceKernelGetMemBlockBase(blk, &base) < 0 || !base) {
+		if (blk >= 0)
+			sceKernelFreeMemBlock(blk);
+		own_short = 1; /* SceShell itself is out of memory */
+		return NULL;
 	}
 	own_total += bytes;
-	return 0;
+	m->blk = blk;
+	m->bytes = bytes;
+	return base;
 }
 
-extern "C" void vta_own_unreserve(unsigned bytes) {
-	own_total -= bytes < own_total ? bytes : own_total;
+extern "C" void vta_own_give(vta_own_mem *m) {
+	if (m->bytes) {
+		sceKernelFreeMemBlock(m->blk);
+		own_total -= m->bytes < own_total ? m->bytes : own_total;
+	}
+	m->blk = 0;
+	m->bytes = 0;
 }
 
 static void own_free(own_pool *p) {

@@ -14,6 +14,12 @@
  *   24 u32 reserved x2
  *   32 u32 offsets[count + 1]   (byte offset of each frame; the last = end of file)
  *   flags & 1 (frames share data): then u32 sizes[count], each frame's stored size
+ *   flags & 2 (song sections): then f32 x 3 the music they were timed to (its length, loop
+ *     start, loop end: the app checks them when the theme's music changes; not used here),
+ *     u32 n (<= VID_SECTIONS), n x {f32 song from, f32 song to,
+ *     u32 first frame, u32 end frame}: while the theme music is between song from and to, the
+ *     video loops frames first..end-1; between sections nothing shows. The video follows the
+ *     music by itself (it goes back with it at its loop point).
  *   frame: u32 kind (0 raw, 1 zlib), u32 stored bytes, then (unpacked) 256 x RGBA + w*h indices
  */
 #include <psp2/kernel/clib.h>
@@ -39,6 +45,7 @@ void vta_own_note_short(void);
 unsigned char *vta_tex_pixels(void *tex);
 
 #define VID_PICS   3
+#define VID_SECTIONS 64
 #define VID_MAX_W  960
 #define VID_MAX_H  544
 #define VID_MAX_FRAMES 9000 /* 10 minutes at 15 fps: the offsets table stays small */
@@ -90,6 +97,9 @@ typedef struct vta_video {
 
 	volatile int want;     /* the frame showing now (the worker reads it and the next ones) */
 	volatile int sec_a, sec_b; /* a song section playing: it loops frames sec_a..sec_b-1 (none: equal) */
+	int nsec;              /* the file's song sections (flags & 2) */
+	float sec_song[VID_SECTIONS][2];
+	int sec_frame[VID_SECTIONS][2];
 	volatile int stop;
 	volatile int ended;    /* the reader thread has finished */
 	SceUID thread;
@@ -1802,6 +1812,24 @@ vta_video *vta_video_open(const char *path, void **texs, void **own, int *w_out,
 	if (sceIoRead(v->fd, v->offsets, obytes + sbytes) != (int)(obytes + sbytes))
 		goto fail;
 	v->sizes = sbytes ? v->offsets + v->count + 1 : NULL;
+	v->nsec = 0;
+	if (flags & 2) {
+		unsigned n = 0;
+		if (sceIoLseek(v->fd, 12, SCE_SEEK_CUR) < 0 || sceIoRead(v->fd, &n, 4) != 4 || n > VID_SECTIONS)
+			goto fail;
+		for (unsigned k = 0; k < n; k++) {
+			unsigned char r[16];
+			if (sceIoRead(v->fd, r, 16) != 16)
+				goto fail;
+			float *song = v->sec_song[v->nsec];
+			sceClibMemcpy(song, r, 8);
+			int a = r[8] | r[9] << 8 | r[10] << 16 | r[11] << 24, b = r[12] | r[13] << 8 | r[14] << 16 | r[15] << 24;
+			if (song[0] >= 0.0f && song[1] > song[0] && song[1] <= 3600.0f && a >= 0 && b > a && b <= v->count) {
+				v->sec_frame[v->nsec][0] = a, v->sec_frame[v->nsec][1] = b;
+				v->nsec++;
+			}
+		}
+	}
 	unsigned ub = unpacked_bytes(v), biggest = 0;
 	for (int f = 0; f < v->count; f++) {
 		unsigned n = v->sizes ? v->sizes[f] : v->offsets[f + 1] - v->offsets[f];
@@ -1893,18 +1921,35 @@ int vta_video_frame(vta_video *v, float t) {
 	return show_frame(v, frame_for(v, t));
 }
 
-/* The picture at time t into a song section that loops the clip from `from` to `to` (seconds
- * into the video). */
-int vta_video_frame_in(vta_video *v, float t, float from, float to) {
-	int a = (int)(from * v->fps + 0.5f), b = (int)(to * v->fps + 0.5f);
-	if (a < 0)
-		a = 0;
-	if (a > v->count - 1)
-		a = v->count - 1;
+/* The video's song section at song time `song` (seconds; < 0: no music, the first); -1 none
+ * (or it has none: vta_video_sections). */
+int vta_video_sections(const vta_video *v) {
+	return v->nsec;
+}
+int vta_video_section_at(const vta_video *v, float song) {
+	if (!v->nsec)
+		return -1;
+	if (song < 0.0f)
+		return 0;
+	for (int k = v->nsec - 1; k >= 0; k--)
+		if (song >= v->sec_song[k][0] && song < v->sec_song[k][1])
+			return k;
+	return -1;
+}
+
+float vta_video_section_start(const vta_video *v, int sec) {
+	return v->sec_song[sec][0];
+}
+
+/* The picture `t` seconds into song section `sec` (its frames round and round). */
+int vta_video_frame_in(vta_video *v, int sec, float t) {
+	int a = v->sec_frame[sec][0], b = v->sec_frame[sec][1];
 	if (b > v->count)
 		b = v->count;
-	if (b <= a)
-		b = a + 1;
+	if (a > b - 1)
+		a = b - 1;
+	if (a < 0)
+		a = 0, b = b > 0 ? b : 1;
 	int k = (int)(t * v->fps);
 	if (k < 0)
 		k = 0;

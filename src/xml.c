@@ -968,20 +968,7 @@ static int parse_effect(element *ef, vta_effect *x) {
 	x->song_to = -1.0f;
 	float_attr(ef->attrs, "from", &x->song_from, 0.0f, 3600.0f);
 	float_attr(ef->attrs, "to", &x->song_to, 0.0f, 3600.0f);
-	{ /* <Section song="from to" clip="from to"/> */
-		element se;
-		const char *p = ef->body.p;
-		x->section_count = 0;
-		while (x->section_count < FX_SECTIONS && next_element(p, ef->body.end, &se)) {
-			p = se.after;
-			span a, b;
-			float *v = x->sections[x->section_count];
-			if (name_is(se.name, se.name_end, "Section") && attr(se.attrs, "song", &a) && attr(se.attrs, "clip", &b) &&
-			    parse_floats(a, v, 2) == 2 && parse_floats(b, v + 2, 2) == 2 && v[0] >= 0.0f && v[1] > v[0] &&
-			    v[1] <= 3600.0f && v[2] >= 0.0f && v[3] > v[2] && v[3] <= 3600.0f)
-				x->section_count++;
-		}
-	}
+
 	/* Emitter defaults: a gentle drift up from the bottom edge. */
 	x->max = 16;
 	x->rate = 4.0f;

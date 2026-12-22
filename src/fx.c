@@ -57,7 +57,10 @@ int vta_loader_poll(void *owner, int *first_failed);
 void vta_loader_forget(void *owner);
 void vta_video_close(vta_video *v);
 int vta_video_frame(vta_video *v, float t);
-int vta_video_frame_in(vta_video *v, float t, float from, float to);
+int vta_video_frame_in(vta_video *v, int sec, float t);
+int vta_video_sections(const vta_video *v);
+float vta_video_section_start(const vta_video *v, int sec);
+int vta_video_section_at(const vta_video *v, float song);
 const vta_star *vta_video_stars(vta_video *v);
 int vta_video_morph(vta_video *v, const vta_wavefx *g, float secs);
 int vta_fx_bg_order(int kind, int sub);
@@ -112,21 +115,10 @@ static float song_now = -1.0f; /* the theme music's position this frame (seconds
 
 /* A song-timed effect's strength: in its from..to window (fading SONG_FADE in and out), else 0;
  * 1 when it isn't song-timed or no music plays (then it runs on its own clock). */
-/* A video's song section playing now: {song from, to, clip from, to}; 0 none. No music: the
- * first, on its own clock. */
-static const float *song_section(const vta_effect *e) {
-	if (!e->section_count || !e->song_clock)
-		return 0;
-	if (song_now < 0.0f)
-		return e->sections[0];
-	for (int i = e->section_count - 1; i >= 0; i--)
-		if (song_now >= e->sections[i][0] && song_now < e->sections[i][1])
-			return e->sections[i];
-	return 0;
-}
+static int between_sections(const vta_effect *e);
 
 static float song_alpha(const vta_effect *e) {
-	if (e->section_count && song_now >= 0.0f && !song_section(e))
+	if (between_sections(e))
 		return 0.0f; /* a video with song sections: nothing between them */
 	if (!e->song_clock || song_now < 0.0f)
 		return 1.0f;
@@ -149,6 +141,12 @@ static void *tex_own[MAX_EFFECTS];  /* big pictures: their own memory (freed wit
 static void *ftex[MAX_EFFECTS][FX_FRAMES]; /* animated effects: every frame (ftex[i][0] == tex[i]) */
 static int tex_frames[MAX_EFFECTS];  /* frames loaded (animated effects; 0 otherwise) */
 static vta_video *vid[MAX_EFFECTS];  /* video effects (.vtv): their stream; ftex holds its pictures */
+
+/* A video with its own song sections, while the music is between them. */
+static int between_sections(const vta_effect *e) {
+	vta_video *v = vid[e - T->effects];
+	return v && song_now >= 0.0f && vta_video_sections(v) && vta_video_section_at(v, song_now) < 0;
+}
 static unsigned int tex_retry_us[MAX_EFFECTS]; /* a load that lacked memory: try again from then */
 static unsigned char tex_tries[MAX_EFFECTS];    /* such tries in a row (a file that never loads stops) */
 #define TEX_TRIES 50                            /* ~10 s of tries, 0.2 s apart */
@@ -1284,11 +1282,12 @@ static void draw_pass(slot_state *s, void *layer, int *budget, int front) {
 					now = s->hold_t;
 			}
 			int f;
-			const float *sec = vid[s->fx[j]] ? song_section(e) : 0;
-			if (sec) /* a song section: loops its piece of the video */
-				f = vta_video_frame_in(vid[s->fx[j]], song_now >= 0.0f ? song_now - sec[0] : clock_s, sec[2], sec[3]);
+			vta_video *vv = vid[s->fx[j]];
+			int sec = vv ? vta_video_section_at(vv, song_now) : -1;
+			if (sec >= 0) /* the video's own song section: loops its frames (no music: on its own clock) */
+				f = vta_video_frame_in(vv, sec, song_now >= 0.0f ? song_now - vta_video_section_start(vv, sec) : clock_s);
 			else
-				f = vid[s->fx[j]] ? vta_video_frame(vid[s->fx[j]], now) : frame_at(s->fx[j], now);
+				f = vv ? vta_video_frame(vv, now) : frame_at(s->fx[j], now);
 			if (f != s->cur_frame[j]) {
 				s->cur_frame[j] = (signed char)f;
 				s->textured &= ~(1 << j);
@@ -1803,8 +1802,12 @@ void fx_theme_changed(const vta_theme *t) {
 	}
 	music_want(musical); /* the music thread only works for themes that follow the music */
 	song_timed = 0;
-	for (int i = 0; T && i < T->effect_count; i++)
-		song_timed |= T->effects[i].song_clock;
+	for (int i = 0; T && i < T->effect_count; i++) { /* (a video may carry its own song sections) */
+		const char *im = T->effects[i].image;
+		int n = (int)sceClibStrnlen(im, sizeof T->effects[i].image);
+		int vtv = n > 4 && im[n - 4] == '.' && (im[n - 3] | 0x20) == 'v' && (im[n - 2] | 0x20) == 't' && (im[n - 1] | 0x20) == 'v';
+		song_timed |= T->effects[i].song_clock || vtv;
+	}
 	if (T)
 		music_song_loop(T->bgm_loop[0], T->bgm_loop[1]);
 	last_us = 0;

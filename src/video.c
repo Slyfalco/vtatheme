@@ -18,7 +18,8 @@
  *     start, loop end: the app checks them when the theme's music changes; not used here),
  *     u32 n (<= VID_SECTIONS), n x {f32 song from, f32 song to,
  *     u32 first frame, u32 end frame}: while the theme music is between song from and to, the
- *     video loops frames first..end-1; between sections nothing shows. The video follows the
+ *     video loops frames first..end-1; an empty section (first = end = 0) and the song between
+ *     sections show nothing, and no frame is read for them. The video follows the
  *     music by itself (it goes back with it at its loop point).
  *   frame: u32 kind (0 raw, 1 zlib), u32 stored bytes, then (unpacked) 256 x RGBA + w*h indices
  */
@@ -1824,7 +1825,7 @@ vta_video *vta_video_open(const char *path, void **texs, void **own, int *w_out,
 			float *song = v->sec_song[v->nsec];
 			sceClibMemcpy(song, r, 8);
 			int a = r[8] | r[9] << 8 | r[10] << 16 | r[11] << 24, b = r[12] | r[13] << 8 | r[14] << 16 | r[15] << 24;
-			if (song[0] >= 0.0f && song[1] > song[0] && song[1] <= 3600.0f && a >= 0 && b > a && b <= v->count) {
+			if (song[0] >= 0.0f && song[1] > song[0] && song[1] <= 3600.0f && ((a >= 0 && b > a && b <= v->count) || (a == 0 && b == 0))) {
 				v->sec_frame[v->nsec][0] = a, v->sec_frame[v->nsec][1] = b;
 				v->nsec++;
 			}
@@ -1926,11 +1927,18 @@ int vta_video_frame(vta_video *v, float t) {
 int vta_video_sections(const vta_video *v) {
 	return v->nsec;
 }
+int vta_video_section_empty(const vta_video *v, int sec) {
+	return v->sec_frame[sec][1] <= v->sec_frame[sec][0];
+}
 int vta_video_section_at(const vta_video *v, float song) {
 	if (!v->nsec)
 		return -1;
-	if (song < 0.0f)
-		return 0;
+	if (song < 0.0f) { /* no music: the first with frames, on its own clock */
+		for (int k = 0; k < v->nsec; k++)
+			if (v->sec_frame[k][1] > v->sec_frame[k][0])
+				return k;
+		return -1;
+	}
 	for (int k = v->nsec - 1; k >= 0; k--)
 		if (song >= v->sec_song[k][0] && song < v->sec_song[k][1])
 			return k;

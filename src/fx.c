@@ -59,6 +59,7 @@ void vta_video_close(vta_video *v);
 int vta_video_frame(vta_video *v, float t);
 int vta_video_frame_in(vta_video *v, int sec, float t);
 int vta_video_sections(const vta_video *v);
+int vta_video_section_empty(const vta_video *v, int sec);
 float vta_video_section_start(const vta_video *v, int sec);
 int vta_video_section_at(const vta_video *v, float song);
 const vta_star *vta_video_stars(vta_video *v);
@@ -142,10 +143,14 @@ static void *ftex[MAX_EFFECTS][FX_FRAMES]; /* animated effects: every frame (fte
 static int tex_frames[MAX_EFFECTS];  /* frames loaded (animated effects; 0 otherwise) */
 static vta_video *vid[MAX_EFFECTS];  /* video effects (.vtv): their stream; ftex holds its pictures */
 
-/* A video with its own song sections, while the music is between them. */
+/* A video with its own song sections, while the music is between them or in an empty one:
+ * nothing shows, and no frame is read. */
 static int between_sections(const vta_effect *e) {
 	vta_video *v = vid[e - T->effects];
-	return v && song_now >= 0.0f && vta_video_sections(v) && vta_video_section_at(v, song_now) < 0;
+	if (!v || song_now < 0.0f || !vta_video_sections(v))
+		return 0;
+	int k = vta_video_section_at(v, song_now);
+	return k < 0 || vta_video_section_empty(v, k);
 }
 static unsigned int tex_retry_us[MAX_EFFECTS]; /* a load that lacked memory: try again from then */
 static unsigned char tex_tries[MAX_EFFECTS];    /* such tries in a row (a file that never loads stops) */
@@ -1284,7 +1289,9 @@ static void draw_pass(slot_state *s, void *layer, int *budget, int front) {
 			int f;
 			vta_video *vv = vid[s->fx[j]];
 			int sec = vv ? vta_video_section_at(vv, song_now) : -1;
-			if (sec >= 0) /* the video's own song section: loops its frames (no music: on its own clock) */
+			if (vv && between_sections(e)) /* nothing shows: no frame asked for */
+				f = s->cur_frame[j] >= 0 ? s->cur_frame[j] : 0;
+			else if (sec >= 0) /* the video's own song section: loops its frames (no music: on its own clock) */
 				f = vta_video_frame_in(vv, sec, song_now >= 0.0f ? song_now - vta_video_section_start(vv, sec) : clock_s);
 			else
 				f = vv ? vta_video_frame(vv, now) : frame_at(s->fx[j], now);

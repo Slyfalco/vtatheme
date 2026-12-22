@@ -2355,14 +2355,15 @@ int vta_loader_poll(void *owner, int *first_failed) {
 int vta_pictures_sized(int count, const unsigned char *table, int stride, void **handles, int max_handles, void **texs, void **pals);
 #define LAY_BLOCKS 6
 
-/* A short record of what layered videos did (ur0:data/vtatheme/vtl_log.txt, a few lines a boot):
- * SceShell's thread only (the loader's results are kept and written from there). */
+/* What went wrong with a layered video (ur0:data/vtatheme/vtl_log.txt: made new each boot, a
+ * few lines at most). SceShell's thread only (the loader's results are kept and written from
+ * there). */
 static int vtl_lines;
 void vta_vtl_log(const char *text) {
-	if (vtl_lines >= 40)
+	if (vtl_lines >= 20)
 		return;
+	SceUID fd = sceIoOpen("ur0:data/vtatheme/vtl_log.txt", SCE_O_WRONLY | SCE_O_CREAT | (vtl_lines ? SCE_O_APPEND : SCE_O_TRUNC), 0666);
 	vtl_lines++;
-	SceUID fd = sceIoOpen("ur0:data/vtatheme/vtl_log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
 	if (fd < 0)
 		return;
 	sceIoWrite(fd, text, sceClibStrnlen(text, 200));
@@ -2533,9 +2534,6 @@ vta_layered *vta_layered_open(const char *path, void **own) {
 	if (job < 0)
 		goto fail;
 	*own = L->own[0];
-	sceClibSnprintf(note, sizeof(note), "open ok: %d pictures in %d blocks, %d layers, %d keys, %d steps", L->npic, L->nown,
-	                L->nlay, L->nkeys, L->count);
-	vta_vtl_log(note);
 	return L;
 fail:
 	sceClibSnprintf(note, sizeof(note), "open failed at %s (pictures %d, layers %d)", why, L ? L->npic : 0, L ? L->nlay : 0);
@@ -2550,8 +2548,8 @@ fail:
 /* The loader's answer for it, once (SceShell's thread): logged. */
 void vta_layered_note(vta_layered *L) {
 	static vta_layered *told[LAY_SLOTS];
-	if (!L || !L->decoded)
-		return;
+	if (!L || L->decoded >= 0)
+		return; /* (only when some failed) */
 	int slot = (int)(L - lays);
 	if (slot < 0 || slot >= LAY_SLOTS || told[slot] == L)
 		return;

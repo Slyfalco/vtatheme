@@ -1321,14 +1321,6 @@ static void draw_layered(slot_state *s, int j, const vta_effect *e, const vta_la
 		}
 		vta_fx_z(0.0f);
 	}
-	static int drawn_told;
-	if (drawn_told < 3 && (used || step >= 0.0f)) {
-		drawn_told++;
-		char note[140];
-		sceClibSnprintf(note, sizeof(note), "draw: step %d, on %d, alpha %d%%, box %dx%d, %d sprites, budget %d", (int)step, on,
-		                (int)(a * 100.0f), on ? (int)v.w : 0, on ? (int)v.h : 0, used, *budget);
-		vta_vtl_log(note);
-	}
 	for (int k = used; k < e->max; k++) {
 		particle *q = &s->p[j][k];
 		if (!q->shown)

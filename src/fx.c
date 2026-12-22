@@ -168,9 +168,24 @@ static float mval_for(int what, int band) {
 static float mval(int band) { /* effects */
 	return mval_for(VTA_MUSIC_EFFECTS, band);
 }
+/* What changes size with the music follows it smoothed: the raw values step unevenly from frame
+ * to frame (the music thread's passes aren't in step with the frames) and rise at once, which on a
+ * size shows as jitter (user, 2026-12-22). Smoothed: rises over ~55 ms, settles over ~140 ms, once
+ * a frame (music_smooth); the same in the app's simulator. Colour and brightness stay sharp. */
+#define SMOOTH_BANDS (MB_BAR0 + MUSIC_BARS)
+static float smooth_v[SMOOTH_BANDS];
+static void music_smooth(float dt) {
+	for (int b = 0; b < SMOOTH_BANDS; b++) {
+		float v = MU ? music_band(MU, b) : 0.0f, c = smooth_v[b];
+		smooth_v[b] = c + (v - c) * clamp01(dt * (v > c ? 18.0f : 7.0f));
+	}
+}
+static float mval_smooth(int what, int band) {
+	return band && band <= SMOOTH_BANDS && MU && vta_music_on(what) ? smooth_v[band - 1] : 0.0f;
+}
 /* pulse="band size alpha": size and alpha multipliers for this frame. */
 static float pulse_size(const vta_effect *e) {
-	return e->pulse_band ? 1.0f + e->pulse_size * mval(e->pulse_band) : 1.0f;
+	return e->pulse_band ? 1.0f + e->pulse_size * mval_smooth(VTA_MUSIC_EFFECTS, e->pulse_band) : 1.0f;
 }
 static float pulse_alpha(const vta_effect *e) {
 	if (!e->pulse_band)
@@ -1480,6 +1495,7 @@ static void fx_cb(void *arg) {
 	if (picker_is_open())
 		return; /* frozen, like the LiveArea */
 	MU = music_frame(dt);
+	music_smooth(dt);
 	song_now = T && T->bgm_loop[1] > 0.0f && song_timed ? music_song_s() : -1.0f;
 	wr_gate_update(dt);
 	clock_s += dt;
@@ -1671,7 +1687,7 @@ static void icons_follow_music(const fx_slot *sl, int n, int reset) {
 	driven = on;
 	float scale = 1.0f, rgb[3] = {1, 1, 1};
 	if (on) {
-		scale += T->ui_pulse * mval_for(VTA_MUSIC_ICONS, T->ui_pulse_band);
+		scale += T->ui_pulse * mval_smooth(VTA_MUSIC_ICONS, T->ui_pulse_band); /* size: smoothed */
 		float k = T->ui_tint * mval_for(VTA_MUSIC_ICONS, T->ui_tint_band);
 		for (int c = 0; c < 3; c++)
 			rgb[c] = 1.0f + (T->ui_tint_rgb[c] - 1.0f) * k;

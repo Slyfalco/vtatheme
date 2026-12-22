@@ -200,7 +200,7 @@ static float pulse_size(const vta_effect *e) {
 static float pulse_alpha(const vta_effect *e) {
 	if (!e->pulse_band)
 		return 1.0f;
-	float a = 1.0f - e->pulse_alpha + e->pulse_alpha * mval(e->pulse_band);
+	float a = 1.0f - e->pulse_alpha + e->pulse_alpha * mval_smooth(VTA_MUSIC_EFFECTS, e->pulse_band); /* smoothed: no flicker */
 	return a < 0.0f ? 0.0f : a;
 }
 /* Our own wave (WaveRender) and the stock wave never show together (user rule): ours is only

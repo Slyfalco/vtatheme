@@ -330,6 +330,41 @@ static int music_loop(SceSize args, void *argp) {
 	return sceKernelExitDeleteThread(0);
 }
 
+/* ---------------------------------------------------------------- the song clock */
+
+static volatile float loop_start_s, loop_end_s;
+
+void music_song_loop(float start, float end) {
+	loop_start_s = start;
+	loop_end_s = end;
+}
+
+float music_song_s(void) {
+	unsigned total, at_us, s0;
+	int tries = 0;
+	do {
+		s0 = seq;
+		__sync_synchronize();
+		total = ring_total;
+		at_us = submit_us;
+		__sync_synchronize();
+	} while ((s0 & 1 || s0 != seq) && ++tries < 8);
+	int port = bgm_port, len = bgm_len, freq = bgm_freq;
+	if (port < 0 || freq <= 0 || total == open_total)
+		return -1.0f;
+	/* the buffer sent last waits behind the one playing (as analyse); paused: where it stopped */
+	unsigned since = sceKernelGetProcessTimeLow() - at_us;
+	int behind = 2 * len - (int)((float)since * freq / 1000000.0f);
+	behind = behind < 0 ? 0 : behind > 2 * len ? 2 * len : behind;
+	unsigned played = total - open_total;
+	played = played > (unsigned)behind ? played - (unsigned)behind : 0;
+	/* in samples (exact for hours): past the loop's end it goes round from its start */
+	unsigned ls = (unsigned)(loop_start_s * (float)freq), le = (unsigned)(loop_end_s * (float)freq);
+	if (le > ls && played >= le)
+		played = ls + (played - ls) % (le - ls);
+	return (float)played / (float)freq;
+}
+
 /* The music now (SceShell's thread): just the last pass's values. */
 const vta_music *music_frame(float dt) {
 	(void)dt;

@@ -294,6 +294,11 @@ typedef struct {
 	int covers;        /* hide_wave only because it covers the screen (a backdrop, not a wave of its own) */
 	int start_after;   /* start="afterFade": held still while the page fades in, then moves */
 	int prewarm;       /* 1 (default): a page appears mid-flight; prewarm="0": starts empty */
+	/* clock="song" from="s" to="s": its time is the theme music's position (in the music's loop)
+	 * less `from`; it shows from `from` to `to` (fading over SONG_FADE), particles only spawn
+	 * then. No music playing: its own clock, always shown. */
+	int song_clock;
+	float song_from, song_to; /* song_to < 0: to the end */
 	int max;           /* particles alive at once (<= FX_MAX_SPRITES) */
 	float rate;        /* spawned per second */
 	float life[2];     /* seconds */
@@ -368,6 +373,12 @@ void music_stop(void);
 const vta_music *music_frame(float dt);
 void music_want(int on);
 float music_band(const vta_music *m, int band);
+/* The theme music's loop (seconds): where the song position goes back to, and from where. */
+void music_song_loop(float start, float end);
+/* Where the theme music is now (seconds, its loop applied), from the samples SceShell has played
+ * on its BGM port; -1 when no music is on. Cheap (no analysis): any thread. */
+float music_song_s(void);
+#define SONG_FADE 0.25f
 /* The user's switches (config.txt: music, music_icons, music_status, music_waves, music_effects;
  * all on unless set to 0, read again live): may this part follow the music? */
 enum { VTA_MUSIC_ICONS = 1, VTA_MUSIC_STATUS = 2, VTA_MUSIC_WAVES = 4, VTA_MUSIC_EFFECTS = 8 };
@@ -407,6 +418,9 @@ typedef struct {
 	/* <m_systemIcons><m_store><m_iconFilePath>icon_store.png</m_iconFilePath></m_store>...:
 	 * the stock icon scheme, for apps stock themes can't change ("" = left as it is) */
 	char sysicon[SYSICONS][64];
+	/* the BGM's loop (seconds of output): it plays to bgm_loop[1], then from bgm_loop[0] (its
+	 * smpl loop, else the whole song; bgm_loop[1] = 0: not read) */
+	float bgm_loop[2];
 } vta_theme;
 
 /* anim.cpp: theme scroll animations, each frame on SceShell's main thread (from fx.c). */

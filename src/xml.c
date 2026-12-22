@@ -963,6 +963,11 @@ static int parse_effect(element *ef, vta_effect *x) {
 	x->rate_band = band_attr(ef->attrs, "musicRate", &rv, 1);
 	x->rate_amt = rv;
 	x->prewarm = !word_attr(ef->attrs, "prewarm", "0");
+	x->song_clock = word_attr(ef->attrs, "clock", "song");
+	x->song_from = 0.0f;
+	x->song_to = -1.0f;
+	float_attr(ef->attrs, "from", &x->song_from, 0.0f, 3600.0f);
+	float_attr(ef->attrs, "to", &x->song_to, 0.0f, 3600.0f);
 	/* Emitter defaults: a gentle drift up from the bottom edge. */
 	x->max = 16;
 	x->rate = 4.0f;
@@ -1193,6 +1198,59 @@ typedef struct {
 	signed char result[SOLID_MAX];
 } solid_cache;
 
+static unsigned le32(const unsigned char *b) {
+	return b[0] | b[1] << 8 | b[2] << 16 | (unsigned)b[3] << 24;
+}
+
+/* The BGM's loop from its RIFF header (AT9): fmt rate, fact total + encoder delay, smpl loop
+ * (start, end inclusive), as seconds of output; the app reads it the same way (anim.rs). */
+static void read_bgm_loop(const char *dir, span name, vta_theme *t) {
+	static unsigned char h[4096];
+	char file[128], path[PATH_LEN + 160];
+	copy_text(name, file, sizeof(file));
+	if (!file[0])
+		return;
+	if (sceClibStrchr(file, ':'))
+		sceClibStrncpy(path, file, sizeof(path) - 1); /* a full path (ux0:...) */
+	else
+		sceClibSnprintf(path, sizeof(path), "%s/%s", dir, file);
+	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+	if (fd < 0)
+		return;
+	int n = sceIoRead(fd, h, sizeof(h));
+	sceIoClose(fd);
+	if (n < 12 || sceClibMemcmp(h, "RIFF", 4) || sceClibMemcmp(h + 8, "WAVE", 4))
+		return;
+	unsigned rate = 0, total = 0, delay = 0, ls = 0, le = 0;
+	int have_total = 0, have_loop = 0;
+	for (int i = 12; i + 8 <= n;) {
+		unsigned len = le32(h + i + 4);
+		const unsigned char *b = h + i + 8;
+		int room = n - (i + 8);
+		if (!sceClibMemcmp(h + i, "fmt ", 4) && room >= 8)
+			rate = le32(b + 4);
+		else if (!sceClibMemcmp(h + i, "fact", 4) && room >= 8)
+			total = le32(b), delay = le32(b + 4), have_total = 1;
+		else if (!sceClibMemcmp(h + i, "smpl", 4) && room >= 52 && le32(b + 28) >= 1)
+			ls = le32(b + 44), le = le32(b + 48), have_loop = 1;
+		else if (!sceClibMemcmp(h + i, "data", 4))
+			break;
+		if (len > (unsigned)n)
+			break;
+		i += 8 + (int)len + (int)(len & 1);
+	}
+	if (!rate || !have_total)
+		return;
+	float start = 0.0f, end = (float)total;
+	if (have_loop && le > ls) {
+		start = ls > delay ? (float)(ls - delay) : 0.0f;
+		end = le + 1 > delay ? (float)(le + 1 - delay) : 0.0f;
+		end = end > (float)total ? (float)total : end;
+	}
+	t->bgm_loop[0] = start / (float)rate;
+	t->bgm_loop[1] = end / (float)rate;
+}
+
 int theme_load(const char *dir, vta_theme *t, int (*get_base)(int, void *)) {
 	char path[PATH_LEN + 16];
 	sceClibSnprintf(path, sizeof(path), "%s/theme.xml", dir);
@@ -1218,6 +1276,9 @@ int theme_load(const char *dir, vta_theme *t, int (*get_base)(int, void *)) {
 	span s;
 	if (attr(ext.attrs, "themeId", &s))
 		copy_text(s, t->theme_id, sizeof(t->theme_id));
+	element bgm;
+	if (find_child(home.body, "m_bgmFilePath", &bgm))
+		read_bgm_loop(dir, bgm.body, t); /* song-timed effects go round with the music's loop */
 
 	element bg, e;
 	if (find_child(home.body, "m_bgParam", &bg)) {

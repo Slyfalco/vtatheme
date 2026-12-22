@@ -106,12 +106,27 @@ typedef struct slot_state {
 	float hold_t;                          /* at this clock time (one renderer at a time: no lag) */
 } slot_state;
 
-/* An effect's strength in its slot: the slot's fade, or full for one taken over by a morph. */
-static float jfade(const slot_state *s, int j) {
-	return (s->full >> j) & 1 ? 1.0f : s->fade;
+static const vta_theme *T;
+static float song_now = -1.0f; /* the theme music's position this frame (seconds; -1: none playing) */
+
+/* A song-timed effect's strength: in its from..to window (fading SONG_FADE in and out), else 0;
+ * 1 when it isn't song-timed or no music plays (then it runs on its own clock). */
+static float song_alpha(const vta_effect *e) {
+	if (!e->song_clock || song_now < 0.0f)
+		return 1.0f;
+	float k = clamp01((song_now - e->song_from) / SONG_FADE);
+	if (e->song_to >= 0.0f) {
+		float out = clamp01((e->song_to - song_now) / SONG_FADE);
+		k = out < k ? out : k;
+	}
+	return k;
 }
 
-static const vta_theme *T;
+/* An effect's strength in its slot: the slot's fade, or full for one taken over by a morph
+ * (times its song window, for song-timed ones). */
+static float jfade(const slot_state *s, int j) {
+	return ((s->full >> j) & 1 ? 1.0f : s->fade) * song_alpha(&T->effects[s->fx[j]]);
+}
 static void *tex[MAX_EFFECTS];
 static int tex_state[MAX_EFFECTS]; /* 0 not tried, 1 loaded, -1 failed */
 static void *tex_own[MAX_EFFECTS];  /* big pictures: their own memory (freed with the picture) */
@@ -178,6 +193,7 @@ static void wr_gate_update(float dt) {
 }
 
 static float clock_s;             /* the theme's clock: track effects with prewarm run on it */
+static int song_timed;            /* the theme has song-timed effects (clock="song") */
 static float fade_secs = 1.0f;    /* that switch's fade time */
 
 /* The page band on the screen (below the 32 px status bar); particles fade out near its edges so
@@ -655,10 +671,13 @@ static void spawn(const vta_effect *e, particle *q) {
 static void step(slot_state *s, float dt, int fading_in) {
 	for (int j = 0; j < s->nfx; j++) {
 		const vta_effect *e = &T->effects[s->fx[j]];
-		if (fading_in && e->start_after)
+		int on_song = e->song_clock && song_now >= 0.0f;
+		if (fading_in && e->start_after && !on_song)
 			continue;
 		if (e->kind >= 1) {
-			s->tt[j] += dt; /* tracks, bars: just their timeline */
+			/* tracks, bars: just their timeline (song-timed: the music's, so it goes back with
+			 * the music at its loop point) */
+			s->tt[j] = on_song ? song_now - e->song_from : s->tt[j] + dt;
 			continue;
 		}
 		particle *p = s->p[j];
@@ -677,7 +696,9 @@ static void step(slot_state *s, float dt, int fading_in) {
 			    q->x > 960.0f + m + 256.0f)
 				q->alive = 0;
 		}
-		s->carry[j] += e->rate * (e->rate_band ? 1.0f + e->rate_amt * mval(e->rate_band) : 1.0f) * dt;
+		/* (song-timed: new ones only inside its window; those out finish their lives) */
+		if (!on_song || song_alpha(e) > 0.0f)
+			s->carry[j] += e->rate * (e->rate_band ? 1.0f + e->rate_amt * mval(e->rate_band) : 1.0f) * dt;
 		for (int k = 0; k < e->max && s->carry[j] >= 1.0f; k++)
 			if (!p[k].alive) {
 				spawn(e, &p[k]);
@@ -1459,6 +1480,7 @@ static void fx_cb(void *arg) {
 	if (picker_is_open())
 		return; /* frozen, like the LiveArea */
 	MU = music_frame(dt);
+	song_now = T && T->bgm_loop[1] > 0.0f && song_timed ? music_song_s() : -1.0f;
 	wr_gate_update(dt);
 	clock_s += dt;
 	if (clock_s > 36000.0f)
@@ -1743,6 +1765,11 @@ void fx_theme_changed(const vta_theme *t) {
 			           T->effects[i].wr.layer[l].shape >= WS_SPECTRUM;
 	}
 	music_want(musical); /* the music thread only works for themes that follow the music */
+	song_timed = 0;
+	for (int i = 0; T && i < T->effect_count; i++)
+		song_timed |= T->effects[i].song_clock;
+	if (T)
+		music_song_loop(T->bgm_loop[0], T->bgm_loop[1]);
 	last_us = 0;
 	if (T && !registered) {
 		mtcl_register(fx_cb, NULL); /* returns nothing */

@@ -15,7 +15,9 @@
  *   32 u32 offsets[count + 1]   (byte offset of each frame; the last = end of file)
  *   flags & 1 (frames share data): then u32 sizes[count], each frame's stored size
  *   flags & 2 (song sections): then f32 x 3 the music they were timed to (its length, loop
- *     start, loop end: the app checks them when the theme's music changes; not used here),
+ *     start, loop end: the app checks them when the theme's music changes),
+ *   flags & 4 (with 2: timed on its own clock, not the music's): the sections are on the video's
+ *     own time, which goes round every "length" seconds (the first of the three),
  *     u32 n (<= VID_SECTIONS), n x {f32 song from, f32 song to,
  *     u32 first frame, u32 end frame}: while the theme music is between song from and to, the
  *     video loops frames first..end-1; an empty section (first = end = 0) and the song between
@@ -99,6 +101,7 @@ typedef struct vta_video {
 	volatile int want;     /* the frame showing now (the worker reads it and the next ones) */
 	volatile int sec_a, sec_b; /* a song section playing: it loops frames sec_a..sec_b-1 (none: equal) */
 	int nsec;              /* the file's song sections (flags & 2) */
+	float own_len;         /* flags & 4: its sections are on its own time, round this long (s) */
 	float sec_song[VID_SECTIONS][2];
 	int sec_frame[VID_SECTIONS][2];
 	volatile int stop;
@@ -1816,8 +1819,10 @@ vta_video *vta_video_open(const char *path, void **texs, void **own, int *w_out,
 	v->nsec = 0;
 	if (flags & 2) {
 		unsigned n = 0;
-		if (sceIoLseek(v->fd, 12, SCE_SEEK_CUR) < 0 || sceIoRead(v->fd, &n, 4) != 4 || n > VID_SECTIONS)
+		float bgm[3];
+		if (sceIoRead(v->fd, bgm, 12) != 12 || sceIoRead(v->fd, &n, 4) != 4 || n > VID_SECTIONS)
 			goto fail;
+		v->own_len = flags & 4 && bgm[0] > 0.05f && bgm[0] <= 3600.0f ? bgm[0] : 0.0f;
 		for (unsigned k = 0; k < n; k++) {
 			unsigned char r[16];
 			if (sceIoRead(v->fd, r, 16) != 16)
@@ -1926,6 +1931,9 @@ int vta_video_frame(vta_video *v, float t) {
  * (or it has none: vta_video_sections). */
 int vta_video_sections(const vta_video *v) {
 	return v->nsec;
+}
+float vta_video_own_len(const vta_video *v) {
+	return v->own_len;
 }
 int vta_video_section_empty(const vta_video *v, int sec) {
 	return v->sec_frame[sec][1] <= v->sec_frame[sec][0];

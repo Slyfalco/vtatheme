@@ -60,6 +60,7 @@ int vta_video_frame(vta_video *v, float t);
 int vta_video_frame_in(vta_video *v, int sec, float t);
 int vta_video_sections(const vta_video *v);
 int vta_video_section_empty(const vta_video *v, int sec);
+float vta_video_own_len(const vta_video *v);
 float vta_video_section_start(const vta_video *v, int sec);
 int vta_video_section_at(const vta_video *v, float song);
 const vta_star *vta_video_stars(vta_video *v);
@@ -116,11 +117,7 @@ static float song_now = -1.0f; /* the theme music's position this frame (seconds
 
 /* A song-timed effect's strength: in its from..to window (fading SONG_FADE in and out), else 0;
  * 1 when it isn't song-timed or no music plays (then it runs on its own clock). */
-static int between_sections(const vta_effect *e);
-
 static float song_alpha(const vta_effect *e) {
-	if (between_sections(e))
-		return 0.0f; /* a video with song sections: nothing between them */
 	if (!e->song_clock || song_now < 0.0f)
 		return 1.0f;
 	float k = clamp01((song_now - e->song_from) / SONG_FADE);
@@ -133,7 +130,10 @@ static float song_alpha(const vta_effect *e) {
 
 /* An effect's strength in its slot: the slot's fade, or full for one taken over by a morph
  * (times its song window, for song-timed ones). */
+static int video_gap(const slot_state *s, int j);
 static float jfade(const slot_state *s, int j) {
+	if (video_gap(s, j))
+		return 0.0f; /* a video in a gap of its timing: nothing shows */
 	return ((s->full >> j) & 1 ? 1.0f : s->fade) * song_alpha(&T->effects[s->fx[j]]);
 }
 static void *tex[MAX_EFFECTS];
@@ -143,15 +143,6 @@ static void *ftex[MAX_EFFECTS][FX_FRAMES]; /* animated effects: every frame (fte
 static int tex_frames[MAX_EFFECTS];  /* frames loaded (animated effects; 0 otherwise) */
 static vta_video *vid[MAX_EFFECTS];  /* video effects (.vtv): their stream; ftex holds its pictures */
 
-/* A video with its own song sections, while the music is between them or in an empty one:
- * nothing shows, and no frame is read. */
-static int between_sections(const vta_effect *e) {
-	vta_video *v = vid[e - T->effects];
-	if (!v || song_now < 0.0f || !vta_video_sections(v))
-		return 0;
-	int k = vta_video_section_at(v, song_now);
-	return k < 0 || vta_video_section_empty(v, k);
-}
 static unsigned int tex_retry_us[MAX_EFFECTS]; /* a load that lacked memory: try again from then */
 static unsigned char tex_tries[MAX_EFFECTS];    /* such tries in a row (a file that never loads stops) */
 #define TEX_TRIES 50                            /* ~10 s of tries, 0.2 s apart */
@@ -227,6 +218,32 @@ static void wr_gate_update(float dt) {
 }
 
 static float clock_s;             /* the theme's clock: track effects with prewarm run on it */
+
+/* The time a video's sections are on: the song's (-1: no music playing), or, timed on its own
+ * clock, its own time round its length. */
+static float video_time(const slot_state *s, int j, vta_video *v) {
+	float len = vta_video_own_len(v);
+	if (len <= 0.0f)
+		return song_now;
+	const vta_effect *e = &T->effects[s->fx[j]];
+	float now = e->kind == 1 ? s->tt[j] : clock_s;
+	if (now < 0.0f)
+		now = 0.0f;
+	return now - len * (float)(int)(now / len);
+}
+
+/* A video with its own sections, while its time is between them or in an empty one: nothing
+ * shows, and no frame is read. */
+static int video_gap(const slot_state *s, int j) {
+	vta_video *v = vid[s->fx[j]];
+	if (!v || !vta_video_sections(v))
+		return 0;
+	float t = video_time(s, j, v);
+	if (t < 0.0f)
+		return 0;
+	int k = vta_video_section_at(v, t);
+	return k < 0 || vta_video_section_empty(v, k);
+}
 static int song_timed;            /* the theme has song-timed effects (clock="song") */
 static float fade_secs = 1.0f;    /* that switch's fade time */
 
@@ -1288,11 +1305,12 @@ static void draw_pass(slot_state *s, void *layer, int *budget, int front) {
 			}
 			int f;
 			vta_video *vv = vid[s->fx[j]];
-			int sec = vv ? vta_video_section_at(vv, song_now) : -1;
-			if (vv && between_sections(e)) /* nothing shows: no frame asked for */
+			float vt = vv ? video_time(s, j, vv) : -1.0f;
+			int sec = vv ? vta_video_section_at(vv, vt) : -1;
+			if (vv && video_gap(s, j)) /* nothing shows: no frame asked for */
 				f = s->cur_frame[j] >= 0 ? s->cur_frame[j] : 0;
-			else if (sec >= 0) /* the video's own song section: loops its frames (no music: on its own clock) */
-				f = vta_video_frame_in(vv, sec, song_now >= 0.0f ? song_now - vta_video_section_start(vv, sec) : clock_s);
+			else if (sec >= 0) /* the video's own section: loops its frames (no music: on its own clock) */
+				f = vta_video_frame_in(vv, sec, vt >= 0.0f ? vt - vta_video_section_start(vv, sec) : clock_s);
 			else
 				f = vv ? vta_video_frame(vv, now) : frame_at(s->fx[j], now);
 			if (f != s->cur_frame[j]) {

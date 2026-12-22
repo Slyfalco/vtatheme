@@ -53,6 +53,7 @@ unsigned char *vta_tex_pixels(void *tex);
 #define VID_MAX_H  544
 #define VID_MAX_FRAMES 9000 /* 10 minutes at 15 fps: the offsets table stays small */
 #define VID_ZMEM   (48 * 1024) /* inflate's state (~7 KB) + its 32 KB window */
+#define VID_CHUNK  (8 * 1024)  /* a frame is unpacked this much at a time here, then copied in */
 
 /* PNG / zlib decoding state: inflate with its own arena, and two rows in cached memory (the row
  * being unfiltered and the one above it), so the picture's (uncached) memory is only written. */
@@ -82,6 +83,9 @@ typedef struct vta_video {
 	unsigned char *packed;
 	unsigned packed_max;
 	unsigned char *scratch; /* our wave: drawn here (cached), then copied into the picture */
+	unsigned char *chunk;   /* a .vtv frame: unpacked here a piece at a time, then copied into
+	                         * the picture (the picture's memory is slow to read, and unpacking
+	                         * reads back what it wrote: straight in, a frame took ~60 ms) */
 	png_dec dec;
 	unsigned char pal_tmp[1024]; /* a frame's palette, built here, copied in last */
 	int png;                /* a folder of 8-bit PNG frames instead of a .vtv */
@@ -119,6 +123,8 @@ typedef struct vta_video {
 	volatile int target;             /* the third: the worker writes the next frame straight into it */
 	volatile int lock;               /* held by the worker while it writes; SceShell's thread only tries */
 	volatile int done;               /* the frame the worker finished last (-1 none) */
+	volatile unsigned read_us;       /* how long reading a frame takes (average): the worker reads
+	                                  * that far ahead, so the frame is ready when it's due */
 	vta_star star[VID_PICS][VTA_STARS]; /* each picture's sharp specks (sprites), drawn with it */
 } vta_video;
 
@@ -1602,10 +1608,20 @@ static int read_frame(vta_video *v, int f, unsigned char *pal, unsigned char *pi
 	int z = inflate(&v->dec.zs, Z_NO_FLUSH);
 	if ((z != Z_OK && z != Z_STREAM_END) || v->dec.zs.avail_out != 0)
 		return -1;
-	v->dec.zs.next_out = pix;
-	v->dec.zs.avail_out = px;
-	z = inflate(&v->dec.zs, Z_FINISH);
-	return z == Z_STREAM_END && v->dec.zs.avail_out == 0 ? 0 : -1;
+	unsigned out = 0;
+	for (;;) {
+		unsigned n = px - out < VID_CHUNK ? px - out : VID_CHUNK;
+		v->dec.zs.next_out = v->chunk;
+		v->dec.zs.avail_out = n;
+		z = inflate(&v->dec.zs, Z_NO_FLUSH);
+		unsigned got = n - v->dec.zs.avail_out;
+		sceClibMemcpy(pix + out, v->chunk, got);
+		out += got;
+		if (z == Z_STREAM_END)
+			return out == px ? 0 : -1;
+		if (z != Z_OK || out >= px || got == 0)
+			return -1;
+	}
 }
 
 static int next_frame(const vta_video *v, int f) {
@@ -1613,6 +1629,46 @@ static int next_frame(const vta_video *v, int f) {
 		return f + 1 < v->sec_b ? f + 1 : v->sec_a;
 	f++;
 	return f < v->count ? f : (v->loop_start < v->count ? v->loop_start : 0);
+}
+
+/* How many frames on from `from` `to` is, going forward (round its section or the clip); -1 not
+ * on the way (another section). */
+static int frames_on(const vta_video *v, int from, int to) {
+	int a = 0, b = v->count;
+	if (v->sec_b > v->sec_a)
+		a = v->sec_a, b = v->sec_b;
+	if (from < a || from >= b || to < a || to >= b)
+		return -1;
+	int n = b - a;
+	return ((to - from) % n + n) % n;
+}
+
+/* Whether the screen takes finished frame `kf` now, `sf` showing and `f` wanted: a frame between
+ * the one showing and the one for now (never one still to come, never going back). */
+static int takeable(const vta_video *v, int kf, int sf, int f) {
+	if (kf < 0 || kf == sf)
+		return 0;
+	if (kf == f)
+		return 1;
+	int to_kf = frames_on(v, sf, kf), to_f = frames_on(v, sf, f);
+	if (to_f >= 0) /* the one showing is on the way: what's ready, if it's no further on */
+		return to_kf > 0 && to_kf <= to_f;
+	/* nothing showing yet, or another section: what's ready, if it's not to come */
+	int behind = frames_on(v, kf, f), n = v->sec_b > v->sec_a ? v->sec_b - v->sec_a : v->count;
+	return behind >= 0 && behind <= n / 2;
+}
+
+/* The frame the worker should read next for `w` wanted now: as far ahead as reading takes. */
+static int frame_to_read(const vta_video *v, int w, int showing) {
+	int lead = 1 + (int)((float)v->read_us * v->fps / 1000000.0f);
+	if (lead > 8)
+		lead = 8;
+	if (showing != w)
+		lead--; /* the one for now isn't in yet */
+	int f = w;
+	for (int i = 0; i < lead; i++)
+		f = next_frame(v, f);
+	return f;
 }
 
 /* The worker: the next frame straight into the free picture (target), palette last. It holds
@@ -1627,9 +1683,19 @@ static int worker(SceSize args, void *argp) {
 		int k = v->target, w = v->want;
 		/* the frame showing now is in: get the one after it ready; else the one for now. Our
 		 * wave (drawn, ~20 ms) aims one ahead even then: "now" would land late every time, and
-		 * the wave would stay a frame behind for good. */
-		int desired = v->pic_frame[v->shown] == w || v->gen ? next_frame(v, w) : w;
-		if (v->pic_frame[k] == desired) {
+		 * the wave would stay a frame behind for good. A video reads as far ahead as reading
+		 * takes (it may be slower than its frame rate). */
+		int sf = v->pic_frame[v->shown], kf = v->pic_frame[k];
+		int desired = v->gen ? next_frame(v, w) : frame_to_read(v, w, sf);
+		/* a video: a finished frame waits for the screen to take it (now, or when it's due);
+		 * only one already behind what's showing is read over. Reading the next one straight
+		 * into it (reading slower than the video) left the screen almost never a whole frame */
+		int waiting = 0;
+		if (!v->gen && kf >= 0 && kf != sf) {
+			int due = frames_on(v, w, kf);
+			waiting = takeable(v, kf, sf, w) || (due > 0 && due <= 9);
+		}
+		if (v->pic_frame[k] == desired || waiting) {
 			__sync_synchronize();
 			v->lock = 0;
 			/* nothing to do until SceShell's thread wants another frame (at most 100 ms, so a
@@ -1643,9 +1709,19 @@ static int worker(SceSize args, void *argp) {
 		}
 		v->pic_frame[k] = -2;
 		__sync_synchronize();
+		/* the picture is ours while it's -2 (SceShell's thread never takes it then, nor changes
+		 * which is the target): read without holding the lock, or SceShell's thread, trying once
+		 * a frame, almost never got a frame in when reading was slower than the video (it
+		 * showed one now and then: the picture jumped about) */
+		v->lock = 0;
+		unsigned t0 = sceKernelGetProcessTimeLow();
 		int ok = read_frame(v, desired, v->pal_tmp, v->pix[k]) == 0;
+		unsigned took = sceKernelGetProcessTimeLow() - t0;
+		v->read_us = v->read_us ? (v->read_us * 7 + took) / 8 : took;
 		if (ok)
 			sceClibMemcpy(v->pal[k], v->pal_tmp, 1024); /* last: the picture shows whole */
+		while (!__sync_bool_compare_and_swap(&v->lock, 0, 1))
+			sceKernelDelayThread(200);
 		__sync_synchronize();
 		v->pic_frame[k] = ok ? desired : -1;
 		if (ok)
@@ -1718,7 +1794,7 @@ static vta_video *video_slot(const char *path) {
  * the worker thread. v->packed_max set by the caller. 0 on success (else v is closed). */
 static int video_start(vta_video *v, const char *path, void **texs, void **own, int *w_out, int *h_out) {
 	unsigned rowb = 2 * (((unsigned)v->w + 16) & ~15u); /* PNG: the row + the one above */
-	unsigned total = v->gen ? (unsigned)(v->w * v->h) : v->packed_max + rowb + VID_ZMEM;
+	unsigned total = v->gen ? (unsigned)(v->w * v->h) : v->packed_max + rowb + VID_ZMEM + (v->png ? 0 : VID_CHUNK);
 	total = (total + 0xFFF) & ~0xFFFu;
 	if (vta_own_reserve(total) < 0)
 		goto fail;
@@ -1739,6 +1815,7 @@ static int video_start(vta_video *v, const char *path, void **texs, void **own, 
 		v->dec.row = v->packed + v->packed_max;
 		v->dec.prev = v->dec.row + rowb / 2;
 		v->dec.zmem = v->dec.row + rowb;
+		v->chunk = v->png ? NULL : v->dec.zmem + VID_ZMEM;
 	}
 	if (vta_video_pictures(v->w, v->h, VID_PICS, own, v->pic, v->pal) != 0)
 		goto fail;
@@ -1990,7 +2067,16 @@ static int show_frame(vta_video *v, int f) {
 	/* done, not the one already showing, and not the next one got ready early. Our wave: only
 	 * the newest drawn (an older one left in the spare picture showed again and again, and the
 	 * worker, finding nothing to do, stopped: the wave stood still, a new page kept the old one) */
-	if (kf >= 0 && kf != v->pic_frame[v->shown] && (kf == f || kf != next_frame(v, f)) && (!v->gen || kf == v->done)) {
+	int sf = v->pic_frame[v->shown];
+	/* a video: a frame between the one showing and the one for now (never one still to come,
+	 * never going back); our wave: as before */
+	int take;
+	if (v->gen) {
+		take = (kf == f || kf != next_frame(v, f)) && kf == v->done;
+	} else {
+		take = takeable(v, kf, sf, f);
+	}
+	if (kf >= 0 && kf != sf && take) {
 		v->before = v->shown;
 		v->shown = k;
 		v->target = 3 - k - v->before; /* shown two frames ago: the GPU is done with it */

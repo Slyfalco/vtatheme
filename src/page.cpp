@@ -826,6 +826,20 @@ static int make_index8(own_pool *p, int w, int h, void **tex, void **pal) {
 	return 0;
 }
 
+// One empty DXT1 picture (4 bits a px, opaque: 8 bytes a 4 x 4 block) of w x h, both powers of
+// two, in pool p (its blocks in the order the GPU reads them: see video.c dxt_at). 0, or -1 (*tex
+// then holds what was made, for release_texs).
+static int make_dxt1(own_pool *p, int w, int h, void **tex) {
+	void *s = paf_new(SURFACE_ALLOC);
+	if (!obj(s))
+		return -1;
+	sceClibMemset(s, 0, SURFACE_ALLOC);
+	paf_surface_ctor(s, (graph::SurfacePool *)p->pool, w, h, ImageMode_DXT1, ImageOrder_Linear, 1, 1, true);
+	paf_surface_add_ref(s);
+	*tex = s;
+	return 0;
+}
+
 static void release_texs(void **texs, int count) {
 	for (int k = 0; k < count; k++)
 		if (texs[k]) {
@@ -856,7 +870,8 @@ extern "C" int vta_video_pictures(int w, int h, int count, void **handle, void *
 // its own): the home screen can't be counted on for one block much over 1 MB once its memory has
 // been used (measured 1008 KB), so a big layered video in one block didn't load at all.
 // table: count entries `stride` bytes apart, each starting with u16 w, u16 h (little endian; w a
-// multiple of 16). handles[] gets each block (at most max_handles). The number of blocks, or -1.
+// multiple of 16; w | 0x8000: a DXT1 picture, no palette: pals[k] NULL). handles[] gets each block
+// (at most max_handles). The number of blocks, or -1.
 #define PIECE (512 * 1024)
 extern "C" int vta_pictures_sized(int count, const unsigned char *table, int stride, void **handles, int max_handles,
                                   void **texs, void **pals) {
@@ -870,7 +885,8 @@ extern "C" int vta_pictures_sized(int count, const unsigned char *table, int str
 		int end = k;
 		while (end < count) {
 			const unsigned char *e = table + end * stride;
-			unsigned need = (unsigned)(e[0] | e[1] << 8) * (unsigned)(e[2] | e[3] << 8) + 2048; /* + palette, alignment */
+			unsigned w = e[0] | e[1] << 8, h = e[2] | e[3] << 8;
+			unsigned need = w & 0x8000 ? (w & 0x7FFF) * h / 2 + 1024 : w * h + 2048; /* + palette, alignment */
 			if (end > k && total + need > PIECE)
 				break;
 			total += need;
@@ -884,7 +900,9 @@ extern "C" int vta_pictures_sized(int count, const unsigned char *table, int str
 		handles[nh++] = p;
 		for (; k < end; k++) {
 			const unsigned char *e = table + k * stride;
-			if (make_index8(p, e[0] | e[1] << 8, e[2] | e[3] << 8, &texs[k], &pals[k]) < 0)
+			int w = e[0] | e[1] << 8, h = e[2] | e[3] << 8;
+			pals[k] = NULL;
+			if ((w & 0x8000 ? make_dxt1(p, w & 0x7FFF, h, &texs[k]) : make_index8(p, w, h, &texs[k], &pals[k])) < 0)
 				goto fail;
 		}
 	}

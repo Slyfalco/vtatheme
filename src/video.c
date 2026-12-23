@@ -237,13 +237,26 @@ static int z_read(png_dec *d, SceUID fd, unsigned *left, unsigned char *in, unsi
 	return (int)(want - d->zs.avail_out);
 }
 
-/* One packed picture (its palette, 1024 bytes, then px indices; zlib) from d's input, d begun
+/* Where block (bx, by) of a DXT1 picture bw x bh blocks (powers of two) goes, in blocks: the
+ * order Paf's own Surface::Copy puts them in (3.60 ScePaf e029ce0a): the low bits of y and x
+ * interleaved (y's bit i to 2i, x's to 2i + 1) up to the shorter side's, the longer side's other
+ * bits above them. */
+static unsigned dxt_at(unsigned bx, unsigned by, unsigned bw, unsigned bh) {
+	unsigned n = (unsigned)__builtin_ctz(bw < bh ? bw : bh), at = 0;
+	for (unsigned i = 0; i < n; i++)
+		at |= (by >> i & 1) << (2 * i) | (bx >> i & 1) << (2 * i + 1);
+	return at | (bx & ~(bh - 1)) << n | (by & ~(bw - 1)) << n;
+}
+
+/* One packed picture (its palette, 1024 bytes - none when pal is NULL - then px bytes; zlib) from d's input, d begun
  * and given its input (in memory: next_in / avail_in; from fd: *left bytes still in the file):
  * unpacked a piece at a time into chunk (VID_CHUNK), then copied into pix (the GPU's memory,
- * slow to read back as unpacking does). 0 when whole, its check sum right; stops when *cancel. */
+ * slow to read back as unpacking does). bw (blocks wide, 0 for 8-bit), bh: a DXT1 picture's
+ * 8-byte blocks, row by row, each put where the GPU reads it (dxt_at). 0 when whole, its check
+ * sum right; stops when *cancel. */
 static int unpack_picture(png_dec *d, SceUID fd, unsigned *left, unsigned char *in, unsigned char *chunk, unsigned char *pal,
-                          unsigned char *pix, unsigned px, const volatile int *cancel) {
-	if (z_read(d, fd, left, in, VID_CHUNK, pal, 1024) != 1024)
+                          unsigned char *pix, unsigned px, unsigned bw, unsigned bh, const volatile int *cancel) {
+	if (pal && z_read(d, fd, left, in, VID_CHUNK, pal, 1024) != 1024)
 		return -1;
 	unsigned out = 0;
 	while (out < px) {
@@ -253,7 +266,13 @@ static int unpack_picture(png_dec *d, SceUID fd, unsigned *left, unsigned char *
 		int g = z_read(d, fd, left, in, VID_CHUNK, chunk, c);
 		if (g < (int)c || g <= 0)
 			return -1;
-		sceClibMemcpy(pix + out, chunk, c);
+		if (!bw)
+			sceClibMemcpy(pix + out, chunk, c);
+		else /* (pieces are whole blocks: VID_CHUNK and px are multiples of 8) */
+			for (unsigned b = 0; b < c; b += 8) {
+				unsigned i = (out + b) / 8;
+				sceClibMemcpy(pix + dxt_at(i % bw, i / bw, bw, bh) * 8, chunk + b, 8);
+			}
 		out += c;
 	}
 	unsigned char end;
@@ -1643,7 +1662,7 @@ static int read_frame(vta_video *v, int f, unsigned char *pal, unsigned char *pi
 	v->dec.zs.next_in = v->packed + 8;
 	v->dec.zs.avail_in = bytes;
 	unsigned none = 0;
-	return unpack_picture(&v->dec, -1, &none, NULL, v->chunk, pal, pix, px, NULL);
+	return unpack_picture(&v->dec, -1, &none, NULL, v->chunk, pal, pix, px, 0, 0, NULL);
 }
 
 static int next_frame(const vta_video *v, int f) {
@@ -2356,13 +2375,19 @@ int vta_loader_poll(void *owner, int *first_failed) {
  *   then in one piece: pictures x {u16 w (a multiple of 16), u16 h, u32 offset from the picture
  *   data, u32 stored bytes}; layers x {u16 keys, u16 0}; keys x {u32 step, u16 picture,
  *   i16 centre x, i16 centre y, u16 w, u16 h, u16 flags (1: hidden)}, each layer's in turn
- *   then the picture data: each zlib of 256 x RGBA + w*h indices */
+ *   then the picture data: each zlib of 256 x RGBA + w*h indices; a picture whose w has 0x8000
+ *   set is DXT1 instead (w & 0x7FFF and h powers of two, 16..1024): zlib of its (w/4)*(h/4) 8-byte
+ *   blocks in row-major order, no palette */
 #define LAY_SLOTS      4
 #define LAY_MAX_PICS   256
 #define LAY_MAX_LAYERS 2048
 #define LAY_MAX_KEYS   65536
 
 int vta_pictures_sized(int count, const unsigned char *table, int stride, void **handles, int max_handles, void **texs, void **pals);
+/* a DXT1 picture's side: a power of two, 16..1024 */
+static int pow2_side(unsigned v) {
+	return v >= 16 && v <= 1024 && !(v & (v - 1));
+}
 #define LAY_BLOCKS 6
 
 /* What went wrong with a layered video (ur0:data/vtatheme/vtl_log.txt: made new each boot, a
@@ -2490,7 +2515,11 @@ vta_layered *vta_layered_open(const char *path, void **own) {
 	for (int k = 0; k < L->npic; k++) {
 		const unsigned char *e = L->ptab + k * 12;
 		unsigned w = le16(e), h = le16(e + 2), n = le32(e + 8);
-		if (w < 16 || (w & 15) || w > 1024 || h < 1 || h > 1024 || n < 8 || n > 1024 + w * h + 4096)
+		if (w & 0x8000) {
+			w &= 0x7FFF;
+			if (!pow2_side(w) || !pow2_side(h) || n < 8 || n > w * h / 2 + 4096)
+				goto fail;
+		} else if (w < 16 || (w & 15) || w > 1024 || h < 1 || h > 1024 || n < 8 || n > 1024 + w * h + 4096)
 			goto fail;
 	}
 	sceIoClose(fd);
@@ -2566,12 +2595,19 @@ static int lay_decode(load_job *j) {
 	int bad = 0;
 	for (int k = 0; k < L->npic && !L->cancel; k++) {
 		const unsigned char *e = L->ptab + k * 12;
-		unsigned px = le16(e) * le16(e + 2), left = le32(e + 8);
+		unsigned w = le16(e), h = le16(e + 2), left = le32(e + 8);
+		int dxt = (w & 0x8000) != 0;
+		w &= 0x7FFF;
+		unsigned px = dxt ? w * h / 2 : w * h;
 		int ok = sceIoLseek(fd, L->data_at + le32(e + 4), SCE_SEEK_SET) >= 0 && z_begin(&load_dec) == 0;
 		load_dec.zs.avail_in = 0;
-		if (ok && unpack_picture(&load_dec, fd, &left, in, chunk, load_pal, L->pix[k], px, &L->cancel) == 0 && !L->cancel)
-			sceClibMemcpy(L->pal[k], load_pal, 1024); /* last: the picture shows whole */
-		else
+		/* (DXT1: no palette, its blocks put where the GPU reads them; 8-bit: the palette last, so
+		 * the picture shows whole) */
+		ok = ok && unpack_picture(&load_dec, fd, &left, in, chunk, dxt ? NULL : load_pal, L->pix[k], px, dxt ? w / 4 : 0, h / 4,
+		                          &L->cancel) == 0 && !L->cancel;
+		if (ok && !dxt)
+			sceClibMemcpy(L->pal[k], load_pal, 1024);
+		if (!ok)
 			bad = 1, L->bad_pics++;
 	}
 	sceIoClose(fd);
